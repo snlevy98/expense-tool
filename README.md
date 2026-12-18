@@ -416,5 +416,5 @@ The seed script is safe to re-run — it skips anything that already exists.
 | Variable | Required | Description |
 |---|---|---|
 | `VITE_SUPABASE_URL` | Yes | Your Supabase project URL. |
-| `VITE_SUPABASE_ANON_KEY` | Yes | Supabase anon/public key. This key is safe to expose — it is designed to be public. |
+| `VITE_SUPABASE_ANON_KEY` | Yes | Supabase anon/public key, used for sign-in only. It is public by design, and safe to expose because the database refuses it: the `close_public_access` migration removes its access to every table, including ones added later. |
 | `VITE_API_URL` | Yes | Full URL to the backend API including the `/api` suffix. Example: `https://your-api.onrender.com/api`. |
