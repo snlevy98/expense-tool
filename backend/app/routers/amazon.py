@@ -455,6 +455,13 @@ async def itemize_orders(
 
         snapshots.append(budget_lifecycle.budget_snapshot(parent))
 
+        # Remember what the bank charged, and tie the items to that row, so
+        # Plaid sync can keep the split adding up to the charge. Splitting an
+        # item row again links its pieces to the same charge.
+        charge_id = parent.split_parent_id or parent.id
+        if parent.split_parent_id is None and parent.bank_amount is None:
+            parent.bank_amount = parent.amount
+
         # Create one child transaction per item
         for item in order.items:
             child = Transaction(
@@ -471,6 +478,7 @@ async def itemize_orders(
                 is_recurring=False,
                 import_source="amazon_itemization",
                 import_batch_id=parent.import_batch_id,
+                split_parent_id=charge_id,
             )
             db.add(child)
             snapshots.append(budget_lifecycle.budget_snapshot(child))

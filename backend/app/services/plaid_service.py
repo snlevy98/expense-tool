@@ -64,6 +64,9 @@ logger = logging.getLogger(__name__)
 
 _SYNC_PAGE_COUNT = 500
 _MAX_SYNC_PAGES = 40  # safety valve — 20k transactions per run is plenty
+# A charge the bank removes and posts again under a new id is the same charge
+# if it lands this close to the old date, on the same account and amount.
+_REISSUE_WINDOW_DAYS = 5
 
 
 class PlaidNotConfigured(Exception):
@@ -309,6 +312,11 @@ async def sync_item(db: AsyncSession, item: PlaidItem) -> dict:
     processing at Plaid — caller should retry later).
     """
     client = get_client()
+    # One sync of an Item at a time. The scheduled sync, the button and the
+    # webhook can overlap, and two that read the same cursor would each insert
+    # the same transactions. The lock lasts until the commit that saves the
+    # new cursor, and the refresh picks up whatever the previous holder wrote.
+    await db.refresh(item, with_for_update=True)
     access_token = decrypt_token(item.access_token)
 
     added_raw: list = []
@@ -365,6 +373,60 @@ def _to_amount(value) -> Decimal:
     return Decimal(str(value)).quantize(Decimal("0.01"))
 
 
+async def _split_children(db: AsyncSession, parent: Transaction) -> list[Transaction]:
+    result = await db.execute(
+        select(Transaction).where(Transaction.split_parent_id == parent.id)
+    )
+    return list(result.scalars().all())
+
+
+async def _apply_bank_change(
+    db: AsyncSession,
+    parent: Transaction,
+    new_date: date,
+    new_amount: Decimal,
+    snapshots: list[dict],
+) -> None:
+    """Apply the bank's new figures to a split charge.
+
+    Only the difference from what it charged before lands on the remainder
+    row, so the split keeps adding up to the charge (the remainder can go
+    negative). Descriptions and categories are the person's and stay. A new
+    date moves the items that were still on the old one.
+    """
+    old_date = parent.transaction_date
+    snapshots.append(budget_lifecycle.budget_snapshot(parent))
+    parent.amount = parent.amount + (new_amount - parent.bank_amount)
+    parent.bank_amount = new_amount
+    parent.transaction_date = new_date
+    snapshots.append(budget_lifecycle.budget_snapshot(parent))
+
+    if new_date == old_date:
+        return
+    for child in await _split_children(db, parent):
+        if child.transaction_date == old_date:
+            snapshots.append(budget_lifecycle.budget_snapshot(child))
+            child.transaction_date = new_date
+            snapshots.append(budget_lifecycle.budget_snapshot(child))
+
+
+def _reissue_of(txn: Transaction, posted: list, account_map: dict, taken: set[str]):
+    """The newly posted transaction that is this removed charge again, or None."""
+    candidates = [
+        t
+        for t in posted
+        if t.transaction_id not in taken
+        and account_map.get(t.account_id) == txn.account_id
+        and _to_amount(t.amount) == txn.bank_amount
+        and abs((t.date - txn.transaction_date).days) <= _REISSUE_WINDOW_DAYS
+    ]
+    return min(
+        candidates,
+        key=lambda t: abs((t.date - txn.transaction_date).days),
+        default=None,
+    )
+
+
 async def _apply_sync_updates(
     db: AsyncSession,
     item: PlaidItem,
@@ -407,10 +469,45 @@ async def _apply_sync_updates(
         )
         existing_refs = {r[0] for r in ref_rows.fetchall() if r[0]}
 
+    snapshots: list[dict] = []
+    modified_count = 0
+    removed_count = 0
+
+    async def _find(ref: str) -> Transaction | None:
+        res = await db.execute(
+            select(Transaction).where(Transaction.external_reference == ref)
+        )
+        return res.scalar_one_or_none()
+
+    # --- A split charge the bank re-issued keeps its split ---
+    # Found before anything is added, so the new id is not imported as a second
+    # full charge beside the items.
+    removed_txns: list[Transaction] = []
+    reissued: set[str] = set()
+    for r in removed_raw:
+        txn = await _find(r.transaction_id)
+        if txn is None:
+            continue  # usually a pending txn we never ingested
+        replacement = None
+        if txn.bank_amount is not None:
+            replacement = _reissue_of(
+                txn, posted, account_map, existing_refs | reissued
+            )
+        if replacement is None:
+            removed_txns.append(txn)
+            continue
+        reissued.add(replacement.transaction_id)
+        txn.external_reference = replacement.transaction_id
+        await _apply_bank_change(
+            db, txn, replacement.date, _to_amount(replacement.amount), snapshots
+        )
+        modified_count += 1
+    await db.flush()
+
     import_batch_id = uuid.uuid4()
     new_txns: list[Transaction] = []
     for t in posted:
-        if t.transaction_id in existing_refs:
+        if t.transaction_id in existing_refs or t.transaction_id in reissued:
             continue
         account_id = account_map.get(t.account_id)
         if account_id is None:
@@ -436,35 +533,33 @@ async def _apply_sync_updates(
         db.add(txn)
         new_txns.append(txn)
 
-    # --- Modified / removed: look up by Plaid transaction_id ---
-    snapshots: list[dict] = []
-    modified_count = 0
-    removed_count = 0
-
-    async def _find(ref: str) -> Transaction | None:
-        res = await db.execute(
-            select(Transaction).where(Transaction.external_reference == ref)
-        )
-        return res.scalar_one_or_none()
-
+    # --- Modified / removed: looked up by Plaid transaction_id ---
     for t in modified_raw:
         if t.pending:
             continue
         txn = await _find(t.transaction_id)
         if txn is None:
             continue
-        snapshots.append(budget_lifecycle.budget_snapshot(txn))
-        txn.transaction_date = t.date
-        txn.amount = _to_amount(t.amount)
-        original = getattr(t, "original_description", None)
-        txn.raw_description = (original or t.name or txn.raw_description)[:2000]
-        snapshots.append(budget_lifecycle.budget_snapshot(txn))
+        if txn.bank_amount is not None:
+            await _apply_bank_change(
+                db, txn, t.date, _to_amount(t.amount), snapshots
+            )
+        else:
+            snapshots.append(budget_lifecycle.budget_snapshot(txn))
+            txn.transaction_date = t.date
+            txn.amount = _to_amount(t.amount)
+            original = getattr(t, "original_description", None)
+            txn.raw_description = (original or t.name or txn.raw_description)[:2000]
+            snapshots.append(budget_lifecycle.budget_snapshot(txn))
         modified_count += 1
 
-    for r in removed_raw:
-        txn = await _find(r.transaction_id)
-        if txn is None:
-            continue  # usually a pending txn we never ingested
+    for txn in removed_txns:
+        # The whole charge is gone, so its items go with it.
+        if txn.bank_amount is not None:
+            for child in await _split_children(db, txn):
+                snapshots.append(budget_lifecycle.budget_snapshot(child))
+                await db.delete(child)
+            await db.flush()
         snapshots.append(budget_lifecycle.budget_snapshot(txn))
         await db.delete(txn)
         removed_count += 1
@@ -534,7 +629,11 @@ async def _detect_recurring_by_ids(txn_ids: list[uuid.UUID]) -> None:
 async def sync_all_items(db: AsyncSession) -> list[dict]:
     """Sync every active Item; used by the manual sync endpoint."""
     items = (
-        await db.execute(select(PlaidItem).where(PlaidItem.is_active == True))  # noqa: E712
+        await db.execute(
+            select(PlaidItem)
+            .where(PlaidItem.is_active == True)  # noqa: E712
+            .order_by(PlaidItem.id)  # one lock order for overlapping runs
+        )
     ).scalars().all()
     results = []
     for item in items:

@@ -66,8 +66,19 @@ class Transaction(Base, TimestampMixin):
     budget_excluded_source: Mapped[str | None] = mapped_column(
         String(10), nullable=True  # 'manual' | 'rule'
     )
+    # A split charge (Amazon itemization). The row the bank knows about stays
+    # as the taxes/fees remainder and records the amount the bank charged; each
+    # item row points back at it. Without both, a later Plaid change to that
+    # charge would put the full amount back beside its items.
+    split_parent_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("transactions.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    bank_amount: Mapped[float | None] = mapped_column(Numeric(10, 2), nullable=True)
 
-    account: Mapped["Account"] = relationship(  # noqa: F821
+    account:Mapped["Account"] = relationship(  # noqa: F821
         "Account", back_populates="transactions"
     )
     category: Mapped["Category | None"] = relationship(  # noqa: F821
