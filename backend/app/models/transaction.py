@@ -1,8 +1,19 @@
 import uuid
-from datetime import date
+from datetime import date, datetime
 
-from sqlalchemy import Boolean, Date, ForeignKey, Index, Numeric, String, Text, text
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy import (
+    Boolean,
+    Date,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    Numeric,
+    String,
+    Text,
+    text,
+)
+from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base, TimestampMixin
@@ -48,8 +59,24 @@ class Transaction(Base, TimestampMixin):
     ai_suggested_subcategory_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), nullable=True
     )
+    # Everything that was suggested, with scores, in the shape documented in
+    # services/suggestions.py. Its top pick always equals the two ids above.
+    # Empty on rows from before scores existed and on CSV imports.
+    suggestion: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True), nullable=True)
+    suggestion_sure: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false"), nullable=False
+    )
     is_recurring: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    # True once the row needs nothing more from enrichment. A row that got no
+    # suggestion stays False, so the next run picks it up again.
     ai_enriched: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    enrich_attempts: Mapped[int] = mapped_column(
+        Integer, default=0, server_default=text("0"), nullable=False
+    )
+    enrich_error: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    enrich_error_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     import_source: Mapped[str] = mapped_column(String(200), nullable=False, default="")
     import_batch_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), nullable=True

@@ -1,8 +1,11 @@
 """
-Local TF-IDF + LogReg category suggestion.
+Local TF-IDF + LogReg category suggestion. No external API.
 
-Drop-in replacement for ai_service.suggest_categories — same async signature,
-same return shape, no external API.
+Two ways to use it:
+  - train_in_memory() gives a Model that scores every category. Enrichment uses
+    this one (see services/suggestions.py). Nothing is written to disk.
+  - train_sync() trains, measures accuracy and saves to disk. Settings →
+    Machine Learning uses this one, for its figures only.
 
 Architecture (Stage 2 spec):
 
@@ -13,13 +16,10 @@ Architecture (Stage 2 spec):
 
   Stage B — Per-category subcategory classifiers
     One small pipeline per category that has >= 5 training examples AND >= 2 distinct
-    subcategories. Categories below that threshold get subcategory_id=None at inference.
+    subcategories. A category below that has nothing to score, so its most used
+    subcategory is suggested without a score.
 
-Confidence:
-  Category top-prob >= 0.40 → return prediction; else None
-  Subcategory top-prob >= 0.30 → return prediction; else None
-
-Persistence:
+Persistence (train_sync only):
   backend/models/categorize/
     metadata.json
     category_clf.joblib
@@ -28,14 +28,13 @@ Persistence:
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import math
-import re
 import threading
 import time
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -61,14 +60,12 @@ MODEL_DIR: Path = (
     Path(__file__).resolve().parent.parent.parent.parent / "models" / "categorize"
 )
 
+# Under this, the classifier doesn't trust its own best category.
 CATEGORY_CONFIDENCE_THRESHOLD = 0.40
-SUBCATEGORY_CONFIDENCE_THRESHOLD = 0.30
 MIN_TRAIN_ROWS = 30
 SUBCATEGORY_MIN_EXAMPLES = 5
 
-# Regex used both for income detection and keyword fallback tokenization
-_INCOME_REGEX = re.compile(r"income|refund|credit", re.IGNORECASE)
-_TOKEN_REGEX = re.compile(r"[a-z0-9]+")
+_FEATURES = ["merchant_name", "raw_description", "amount"]
 
 
 # ---------------------------------------------------------------------------
@@ -245,6 +242,58 @@ def get_model_metadata() -> dict[str, Any] | None:
 # ---------------------------------------------------------------------------
 
 
+def _training_frame(rows: list[dict]) -> pd.DataFrame:
+    df = pd.DataFrame(rows)
+    # Defensive: ensure required columns exist and have sensible dtypes
+    for col in ("merchant_name", "raw_description", "amount", "category_id", "weight"):
+        if col not in df.columns:
+            raise ValueError(f"Training rows missing required column: {col}")
+    df["merchant_name"] = df["merchant_name"].fillna("").astype(str)
+    df["raw_description"] = df["raw_description"].fillna("").astype(str)
+    df["amount"] = df["amount"].fillna("0").astype(str)
+    df["category_id"] = df["category_id"].astype(str)
+    df["weight"] = df["weight"].astype(float)
+    return df
+
+
+def _fit_categories(df: pd.DataFrame) -> Pipeline:
+    """Stage A."""
+    clf = _build_pipeline()
+    clf.fit(
+        df[_FEATURES],
+        df["category_id"].to_numpy(),
+        clf__sample_weight=df["weight"].to_numpy(),
+    )
+    return clf
+
+
+def _fit_subcategories(df: pd.DataFrame) -> dict[str, Pipeline]:
+    """Stage B, for each category with enough to learn from."""
+    clfs: dict[str, Pipeline] = {}
+    if "subcategory_id" not in df.columns:
+        return clfs
+    for cat_id in df["category_id"].unique():
+        sub_df = df[
+            (df["category_id"] == cat_id) & df["subcategory_id"].notna()
+        ].copy()
+        if len(sub_df) < SUBCATEGORY_MIN_EXAMPLES:
+            continue
+        sub_df["subcategory_id"] = sub_df["subcategory_id"].astype(str)
+        if sub_df["subcategory_id"].nunique() < 2:
+            continue
+        pipe = _build_pipeline()
+        try:
+            pipe.fit(
+                sub_df[_FEATURES],
+                sub_df["subcategory_id"].to_numpy(),
+                clf__sample_weight=sub_df["weight"].to_numpy(),
+            )
+            clfs[cat_id] = pipe
+        except Exception:
+            logger.exception("Subcategory classifier failed for category %s", cat_id)
+    return clfs
+
+
 def train_sync(rows: list[dict]) -> dict[str, Any]:
     """
     Synchronous training entry point. Call via ``asyncio.to_thread``.
@@ -259,51 +308,15 @@ def train_sync(rows: list[dict]) -> dict[str, Any]:
             f"got {len(rows)}"
         )
 
-    df = pd.DataFrame(rows)
-    # Defensive: ensure required columns exist and have sensible dtypes
-    for col in ("merchant_name", "raw_description", "amount", "category_id", "weight"):
-        if col not in df.columns:
-            raise ValueError(f"Training rows missing required column: {col}")
-    df["merchant_name"] = df["merchant_name"].fillna("").astype(str)
-    df["raw_description"] = df["raw_description"].fillna("").astype(str)
-    df["amount"] = df["amount"].fillna("0").astype(str)
-    df["category_id"] = df["category_id"].astype(str)
-    df["weight"] = df["weight"].astype(float)
-
-    X = df[["merchant_name", "raw_description", "amount"]]
-    y = df["category_id"].to_numpy()
-    weights = df["weight"].to_numpy()
-
-    # ---- Stage A: category classifier ----
-    cat_clf = _build_pipeline()
-    cat_clf.fit(X, y, clf__sample_weight=weights)
+    df = _training_frame(rows)
+    cat_clf = _fit_categories(df)
 
     # ---- Cross-validated per-category accuracy ----
-    overall_accuracy, per_category = _evaluate_cv(X, y, weights)
+    overall_accuracy, per_category = _evaluate_cv(
+        df[_FEATURES], df["category_id"].to_numpy(), df["weight"].to_numpy()
+    )
 
-    # ---- Stage B: per-category subcategory classifiers ----
-    subcat_clfs: dict[str, Pipeline] = {}
-    if "subcategory_id" in df.columns:
-        for cat_id in df["category_id"].unique():
-            sub_df = df[
-                (df["category_id"] == cat_id) & df["subcategory_id"].notna()
-            ].copy()
-            if len(sub_df) < SUBCATEGORY_MIN_EXAMPLES:
-                continue
-            sub_df["subcategory_id"] = sub_df["subcategory_id"].astype(str)
-            if sub_df["subcategory_id"].nunique() < 2:
-                continue
-            sub_X = sub_df[["merchant_name", "raw_description", "amount"]]
-            sub_y = sub_df["subcategory_id"].to_numpy()
-            sub_w = sub_df["weight"].to_numpy()
-            sub_pipe = _build_pipeline()
-            try:
-                sub_pipe.fit(sub_X, sub_y, clf__sample_weight=sub_w)
-                subcat_clfs[cat_id] = sub_pipe
-            except Exception:
-                logger.exception(
-                    "Subcategory classifier failed for category %s", cat_id
-                )
+    subcat_clfs = _fit_subcategories(df)
 
     # ---- Persist ----
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
@@ -399,178 +412,99 @@ def _evaluate_cv(
 
 
 # ---------------------------------------------------------------------------
-# Inference
+# In memory: train and score
 # ---------------------------------------------------------------------------
 
 
-async def suggest_categories(
-    transactions: list[dict],
-    categories: list[dict],
-    examples_text: str = "",  # accepted for compat with ai_service signature
-) -> list[dict]:
-    """
-    Drop-in replacement for ai_service.suggest_categories.
+@dataclass(frozen=True)
+class Model:
+    cat_clf: Pipeline
+    subcat_clfs: dict[str, Pipeline]
+    # Most used subcategory of each category that has no classifier of its own
+    usual_subcategory: dict[str, str]
 
-    Returns one dict per input transaction:
-      {"index": int, "category_id": "uuid-str" | None, "subcategory_id": "uuid-str" | None}
-    """
-    if not transactions or not categories:
-        return []
+    def score(self, rows: list[dict], categories: list[dict]) -> list[dict | None]:
+        """One suggestion per row, in the shape described in
+        services/suggestions.py, holding every category in `categories` that
+        was in the training data. None if there isn't one.
 
-    # Even with a model, if a category was created after training, it can't be
-    # predicted — but unchanged categories still work fine.
-    allowed_cat_ids: set[str] = {str(c["id"]) for c in categories}
-    allowed_subcat_ids: dict[str, set[str]] = {
-        str(c["id"]): {str(s["id"]) for s in c.get("subcategories", [])}
-        for c in categories
-    }
-    income_cat_ids: set[str] = {
-        str(c["id"])
-        for c in categories
-        if _INCOME_REGEX.search(c.get("name", "") or "")
-    }
+        rows: {"merchant_name", "raw_description", "amount"}
+        """
+        if not rows:
+            return []
+        df = pd.DataFrame(
+            [
+                {
+                    "merchant_name": r.get("merchant_name") or r.get("raw_description") or "",
+                    "raw_description": r.get("raw_description") or "",
+                    "amount": str(r.get("amount", "0")),
+                }
+                for r in rows
+            ]
+        )
+        active = {
+            str(c["id"]): {str(s["id"]) for s in c.get("subcategories", [])}
+            for c in categories
+        }
+        cat_probs = self.cat_clf.predict_proba(df)
+        sub_probs = {
+            cat_id: clf.predict_proba(df)
+            for cat_id, clf in self.subcat_clfs.items() if cat_id in active
+        }
 
-    with _model_lock:
-        model = _loaded_model
+        def subcategories(i: int, cat_id: str) -> list[dict]:
+            if cat_id in sub_probs:
+                scored = zip(self.subcat_clfs[cat_id].classes_, sub_probs[cat_id][i])
+                return _best_first(scored, active[cat_id])
+            usual = self.usual_subcategory.get(cat_id)
+            return [{"id": usual, "p": None}] if usual in active[cat_id] else []
 
-    if model is None:
-        return _keyword_fallback(transactions, categories)
-
-    return await asyncio.to_thread(
-        _predict_sync,
-        transactions,
-        model,
-        allowed_cat_ids,
-        allowed_subcat_ids,
-        income_cat_ids,
-    )
+        results: list[dict | None] = []
+        for i in range(len(rows)):
+            entries = [
+                {**entry, "subs": subcategories(i, entry["id"])}
+                for entry in _best_first(zip(self.cat_clf.classes_, cat_probs[i]), active)
+            ]
+            results.append({"source": "model", "categories": entries} if entries else None)
+        return results
 
 
-def _predict_sync(
-    transactions: list[dict],
-    model: dict[str, Any],
-    allowed_cat_ids: set[str],
-    allowed_subcat_ids: dict[str, set[str]],
-    income_cat_ids: set[str],
-) -> list[dict]:
-    cat_clf: Pipeline = model["cat_clf"]
-    subcat_clfs: dict[str, Pipeline] = model["subcat_clfs"]
+def _best_first(scored, allowed) -> list[dict]:
+    entries = [
+        {"id": str(id_), "p": round(float(p), 4)} for id_, p in scored if str(id_) in allowed
+    ]
+    return sorted(entries, key=lambda e: -e["p"])
 
-    df = pd.DataFrame(
-        [
-            {
-                "merchant_name": (
-                    t.get("merchant_name") or t.get("raw_description") or ""
-                ),
-                "raw_description": t.get("raw_description") or "",
-                "amount": str(t.get("amount", "0")),
-            }
-            for t in transactions
+
+def train_in_memory(rows: list[dict]) -> Model | None:
+    """Same rows as train_sync. None if there is too little to learn from.
+    Blocking: call it in a thread."""
+    if len(rows) < MIN_TRAIN_ROWS or len({r["category_id"] for r in rows}) < 2:
+        logger.info("Too little history to train the classifier on (%d rows)", len(rows))
+        return None
+    started = time.monotonic()
+    df = _training_frame(rows)
+    cat_clf, subcat_clfs = _fit_categories(df), _fit_subcategories(df)
+    usual = {
+        str(cat_id): str(subs.value_counts().sort_index().idxmax())
+        for cat_id, subs in df.dropna(subset=["subcategory_id"]).groupby("category_id")[
+            "subcategory_id"
         ]
+        if cat_id not in subcat_clfs
+    }
+    # Render's free plan has 512 MB. If the peak gets near 400, keep the
+    # trained model in the database instead of training on every restart.
+    peak = _peak_memory_mb()
+    logger.info(
+        "Classifier trained in memory: %d rows, %.1f s, peak memory %s",
+        len(rows), time.monotonic() - started, f"{peak:.0f} MB" if peak else "unknown",
     )
-
-    cat_classes = np.asarray([str(c) for c in cat_clf.classes_])
-    cat_probs = cat_clf.predict_proba(df)
-
-    allowed_mask = np.array([c in allowed_cat_ids for c in cat_classes], dtype=bool)
-
-    results: list[dict] = []
-    for i, t in enumerate(transactions):
-        idx = t.get("index", i)
-        probs = cat_probs[i].copy()
-        probs[~allowed_mask] = 0.0
-
-        if probs.sum() == 0:
-            results.append({"index": idx, "category_id": None, "subcategory_id": None})
-            continue
-
-        # Negative-amount → income-like preference (mirrors the Groq prompt rule).
-        # Only apply if an income-like category is in the top-3 candidates;
-        # otherwise the model probably has a better idea (e.g. a refund category).
-        try:
-            amt = float(t.get("amount", 0) or 0)
-        except (TypeError, ValueError):
-            amt = 0.0
-        if amt < 0 and income_cat_ids:
-            top3 = np.argsort(probs)[-3:]
-            for j in top3:
-                if cat_classes[j] in income_cat_ids:
-                    # Promote to top by setting just above current max
-                    probs[j] = float(probs.max()) + 0.01
-                    break
-
-        top_idx = int(np.argmax(probs))
-        top_p = float(probs[top_idx])
-        cat_id = str(cat_classes[top_idx])
-
-        if top_p < CATEGORY_CONFIDENCE_THRESHOLD:
-            results.append({"index": idx, "category_id": None, "subcategory_id": None})
-            continue
-
-        # ---- Subcategory ----
-        subcat_id: str | None = None
-        if cat_id in subcat_clfs:
-            allowed_subs = allowed_subcat_ids.get(cat_id, set())
-            sub_pipe = subcat_clfs[cat_id]
-            sub_classes = np.asarray([str(s) for s in sub_pipe.classes_])
-            sub_probs = sub_pipe.predict_proba(df.iloc[[i]])[0].copy()
-            sub_allowed_mask = np.array(
-                [s in allowed_subs for s in sub_classes], dtype=bool
-            )
-            sub_probs[~sub_allowed_mask] = 0.0
-            if sub_probs.sum() > 0:
-                sub_top = int(np.argmax(sub_probs))
-                if float(sub_probs[sub_top]) >= SUBCATEGORY_CONFIDENCE_THRESHOLD:
-                    subcat_id = str(sub_classes[sub_top])
-
-        results.append(
-            {"index": idx, "category_id": cat_id, "subcategory_id": subcat_id}
-        )
-
-    return results
+    return Model(cat_clf, subcat_clfs, usual)
 
 
-# ---------------------------------------------------------------------------
-# Cold-start / no-model fallback
-# ---------------------------------------------------------------------------
-
-
-def _keyword_fallback(
-    transactions: list[dict], categories: list[dict]
-) -> list[dict]:
-    """
-    No-model fallback: token overlap between merchant_name and category names.
-    Returns category_id=None when no category shares any token with the merchant.
-    """
-    results: list[dict] = []
-    for i, t in enumerate(transactions):
-        merchant = (t.get("merchant_name") or t.get("raw_description") or "").lower()
-        merchant_tokens = set(_TOKEN_REGEX.findall(merchant))
-
-        best_cat_id: str | None = None
-        best_subcat_id: str | None = None
-        best_score = 0
-
-        for cat in categories:
-            cat_tokens = set(_TOKEN_REGEX.findall((cat.get("name") or "").lower()))
-            score = len(merchant_tokens & cat_tokens)
-            if score > best_score:
-                best_score = score
-                best_cat_id = str(cat["id"])
-                best_subcat_id = None
-                for sub in cat.get("subcategories", []):
-                    sub_tokens = set(
-                        _TOKEN_REGEX.findall((sub.get("name") or "").lower())
-                    )
-                    if merchant_tokens & sub_tokens:
-                        best_subcat_id = str(sub["id"])
-                        break
-
-        results.append(
-            {
-                "index": t.get("index", i),
-                "category_id": best_cat_id,
-                "subcategory_id": best_subcat_id,
-            }
-        )
-    return results
+def _peak_memory_mb() -> float | None:
+    try:
+        import resource  # Linux only
+    except ImportError:
+        return None
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024

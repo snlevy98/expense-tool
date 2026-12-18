@@ -274,7 +274,13 @@ async def reconcile_transaction_change(
         )
     )
     settled = {(row.month, row.year) for row in settled_result.all()}
-    affected = [(m, y, sub) for (m, y, sub) in pairs if (m, y) in settled]
+    # Oldest month first. A balance can't go below zero, so an overage draws on
+    # whatever the months before it left: the order changes the result, and it
+    # has to be the same every time.
+    affected = sorted(
+        (p for p in pairs if (p[0], p[1]) in settled),
+        key=lambda p: (p[1], p[0], str(p[2])),
+    )
     if not affected:
         return
 

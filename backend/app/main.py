@@ -27,7 +27,7 @@ async def lifespan(app: FastAPI):
     logger.info("Starting expense-tracker API (env=%s)", settings.ENVIRONMENT)
 
     # Load the local categorization model from disk if present.
-    # Safe to call before any request — falls back to keyword matching when missing.
+    # Only the Settings page uses it; suggestions train their own in memory.
     try:
         ml_categorize.load_model_if_exists()
     except Exception:

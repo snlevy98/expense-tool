@@ -7,9 +7,7 @@ pydantic==2.9.2
 pydantic-settings==2.5.2
 python-multipart==0.0.12
 python-jose[cryptography]==3.3.0
-google-genai
-groq
-cohere
+anthropic==2.23.0
 pandas==2.2.3
 openpyxl==3.1.5
 python-dotenv==1.0.1

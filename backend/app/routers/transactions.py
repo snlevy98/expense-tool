@@ -13,7 +13,13 @@ from app.middleware.auth import require_auth
 from app.models.transaction import Transaction
 from app.schemas.budget import BudgetExclusionUpdate
 from app.schemas.transaction import EnrichPendingResponse, EnrichStatusResponse, PaginatedTransactions, TransactionOut, TransactionUpdate
-from app.services.enrichment_service import get_enrichment_progress, is_enrichment_running, run_background_enrichment
+from app.services.claude_client import blocked_reason
+from app.services.enrichment_service import (
+    get_enrichment_status,
+    is_enrichment_running,
+    retry_waiting,
+    run_background_enrichment,
+)
 from app.services.transaction_service import (
     delete_transaction,
     export_transactions_csv,
@@ -27,10 +33,11 @@ router = APIRouter(prefix="/transactions", tags=["transactions"])
 
 @router.get("/enrich-status", response_model=EnrichStatusResponse)
 async def enrich_status(
+    db: AsyncSession = Depends(get_db),
     auth: dict = Depends(require_auth),
 ) -> EnrichStatusResponse:
-    """Return current background enrichment progress (no DB access needed)."""
-    return EnrichStatusResponse(**get_enrichment_progress())
+    """Background enrichment: progress, what is left and why, and AI spend."""
+    return EnrichStatusResponse(**await get_enrichment_status(db))
 
 
 @router.get("/uncategorized-count")
@@ -175,9 +182,12 @@ async def enrich_pending(
     auth: dict = Depends(require_auth),
 ) -> EnrichPendingResponse:
     """
-    Find all unenriched non-Amazon transactions and kick off background enrichment.
-    Returns immediately — enrichment runs as a background task.
-    Capped at 500 rows per call; click again to process more after rate limits reset.
+    Try every waiting transaction again, including ones that had used up their
+    attempts. Returns immediately — enrichment runs as a background task.
+
+    Answers 502 when Claude can't be asked at all (a missing setting, or the
+    spending cap), because that is what the page shows as an error. The run
+    still starts: it settles the rows that don't need Claude.
     """
     if is_enrichment_running():
         return EnrichPendingResponse(
@@ -185,23 +195,18 @@ async def enrich_pending(
             message="Enrichment is already running — suggestions will appear shortly.",
         )
 
-    result = await db.execute(
-        select(Transaction)
-        .where(
-            and_(
-                Transaction.ai_enriched == False,   # noqa: E712
-                Transaction.merchant_name != "Amazon",
-            )
-        )
-        .limit(500)
-    )
-    pending = result.scalars().all()
-
-    if not pending:
+    count = await retry_waiting(db)
+    if not count:
         return EnrichPendingResponse(queued=0, message="No transactions need enrichment.")
+    # The run has its own sessions, so it has to be able to see the retry.
+    await db.commit()
 
-    asyncio.create_task(run_background_enrichment(list(pending)))
-    count = len(pending)
+    asyncio.create_task(run_background_enrichment())
+    if reason := await blocked_reason():
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"AI suggestions are stopped: {reason}.",
+        )
     return EnrichPendingResponse(
         queued=count,
         message=f"Enrichment started for {count} transaction{'s' if count != 1 else ''}.",

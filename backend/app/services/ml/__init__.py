@@ -1,1 +1,1 @@
-"""Local ML services — drop-in replacements for ai_service calls."""
+"""The tracker's own category classifier."""

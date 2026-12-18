@@ -2,7 +2,7 @@
 
 A self-hosted household expense tracking app with AI-powered transaction categorization, budget management, automatic bank sync via Plaid, and multi-source import (CSV, Excel, Amazon order history).
 
-**Stack:** FastAPI (Python) · PostgreSQL · React · Supabase Auth · Google Gemini · Groq · Cohere · Render · Vercel
+**Stack:** FastAPI (Python) · PostgreSQL · React · Supabase Auth · Claude · Render · Vercel
 
 ---
 
@@ -11,22 +11,20 @@ A self-hosted household expense tracking app with AI-powered transaction categor
 1. [How It Works](#how-it-works)
 2. [External Services Overview](#external-services-overview)
 3. [Step 1 — Supabase (Auth + Database)](#step-1--supabase-auth--database)
-4. [Step 2 — Google Gemini (AI)](#step-2--google-gemini-ai)
-5. [Step 3 — Groq (AI)](#step-3--groq-ai)
-6. [Step 4 — Cohere (AI)](#step-4--cohere-ai)
-7. [Step 5 — Deploy the Backend on Render](#step-5--deploy-the-backend-on-render)
-8. [Step 6 — Deploy the Frontend on Vercel](#step-6--deploy-the-frontend-on-vercel)
-9. [Step 7 — First Launch & Seed Data](#step-7--first-launch--seed-data)
-10. [Running Locally](#running-locally)
-11. [Customizing Categories](#customizing-categories)
-12. [Environment Variable Reference](#environment-variable-reference)
+4. [Step 2 — Claude (AI)](#step-2--claude-ai)
+5. [Step 3 — Deploy the Backend on Render](#step-3--deploy-the-backend-on-render)
+6. [Step 4 — Deploy the Frontend on Vercel](#step-4--deploy-the-frontend-on-vercel)
+7. [Step 5 — First Launch & Seed Data](#step-5--first-launch--seed-data)
+8. [Running Locally](#running-locally)
+9. [Customizing Categories](#customizing-categories)
+10. [Environment Variable Reference](#environment-variable-reference)
 
 ---
 
 ## How It Works
 
 1. You import bank transactions via CSV/Excel export from your bank, or upload your Amazon order history.
-2. The backend uses AI to clean up raw bank descriptions into readable merchant names, then suggests a category for each transaction.
+2. The backend cleans up raw bank descriptions into readable merchant names with Claude, then suggests a category for each transaction. A small classifier trained on what you already confirmed handles the merchants it knows; Claude handles the rest.
 3. You review and confirm categories on the **Categorize** tab. Amazon orders can be itemized into individual line items.
 4. The **Dashboard** and **Reports** tabs show spending breakdowns, budget vs. actual, trends over time, and recurring charges.
 5. You manage budgets per category (or subcategory) on the **Budgets** tab.
@@ -39,14 +37,12 @@ A self-hosted household expense tracking app with AI-powered transaction categor
 |---|---|---|
 | [Supabase](https://supabase.com) | User authentication & JWT tokens | Free (unlimited auth) |
 | [Neon](https://neon.tech) or Supabase DB | PostgreSQL database | Free tier available |
-| [Google AI Studio](https://aistudio.google.com) | Merchant name normalization | Free API key |
-| [Groq](https://console.groq.com) | Transaction category suggestions | Free (100k tokens/day) |
-| [Cohere](https://dashboard.cohere.com) | Recurring transaction detection | Free trial key |
+| [Claude](https://platform.claude.com) | Merchant names, categories, recurring charges, budget suggestions | None: pay per use, cents a month, with a cap you set |
 | [Plaid](https://dashboard.plaid.com) | Automatic bank/credit-card transaction sync | Free (Trial plan, 10 institutions) |
 | [Render](https://render.com) | Backend API hosting | Free tier (spins down when idle) |
 | [Vercel](https://vercel.com) | Frontend hosting | Free |
 
-All services have free tiers sufficient for personal use. You do not need to enter a credit card for any of them.
+All services except Claude have free tiers sufficient for personal use. Claude is optional: without it the app works, and you pick categories the classifier can't by hand.
 
 ---
 
@@ -112,52 +108,29 @@ This is the login you'll use on the app's login page.
 
 ---
 
-## Step 2 — Google Gemini (AI)
+## Step 2 — Claude (AI)
 
-Gemini normalizes raw bank transaction descriptions into clean merchant names (e.g. `SQ *COFFEE SHOP 1234 TX` → `Local Coffee Shop`). This is the only required AI key.
+Claude turns raw bank descriptions into clean merchant names (e.g. `SQ *COFFEE SHOP 1234 TX` → `Local Coffee Shop`), suggests categories, spots recurring charges and suggests budgets.
 
-1. Go to [https://aistudio.google.com](https://aistudio.google.com).
-2. Sign in with a Google account.
-3. Click **Get API key** in the left sidebar.
-4. Click **Create API key** → **Create API key in new project**.
-5. Copy the key (starts with `AIza...`).
+1. Go to [https://platform.claude.com](https://platform.claude.com), sign up, and add a small amount of credit.
+2. Create a separate workspace for this app and give it a monthly spend limit.
+3. Create an API key in that workspace and copy it.
 
-Save this as `GEMINI_API_KEY`.
+Save this as `ANTHROPIC_API_KEY`.
 
----
+`AI_MONTHLY_BUDGET_USD` is the app's own cap. It adds up what each call cost in the `ai_usage` table and stops calling Claude when the month (UTC) reaches the cap. The workspace limit is the backstop.
 
-## Step 3 — Groq (AI)
-
-Groq suggests spending categories for each transaction. It has a generous free tier of 100,000 tokens per day. Without this key the app falls back to Gemini for categorization, which depletes the same rate-limit pool as merchant normalization.
-
-1. Go to [https://console.groq.com](https://console.groq.com).
-2. Sign up with Google or email.
-3. Go to **API Keys** in the left sidebar.
-4. Click **Create API Key**, give it a name, and copy the key (starts with `gsk_...`).
-
-Save this as `GROQ_API_KEY`.
+If the key, the model or the cap is missing, or the cap is reached, only the AI features stop. Transactions keep waiting for a suggestion, and **Auto-categorize** says why.
 
 ---
 
-## Step 4 — Cohere (AI)
+## Step 3 — Deploy the Backend on Render
 
-Cohere identifies recurring transactions such as subscriptions, utilities, and loan payments. Without this key the app falls back to Gemini.
-
-1. Go to [https://dashboard.cohere.com](https://dashboard.cohere.com).
-2. Sign up with Google or email.
-3. Your **Trial API key** is shown on the dashboard home page. Copy it.
-
-Save this as `COHERE_API_KEY`.
-
----
-
-## Step 5 — Deploy the Backend on Render
-
-### 5a. Create a Render account
+### 3a. Create a Render account
 
 1. Go to [https://render.com](https://render.com) and sign up. GitHub sign-in is easiest since you'll need to connect your repo.
 
-### 5b. Create a new Web Service
+### 3b. Create a new Web Service
 
 1. In the Render dashboard, click **New → Web Service**.
 2. Connect your GitHub account if prompted, then select your fork of this repository.
@@ -174,7 +147,7 @@ Save this as `COHERE_API_KEY`.
    | **Start Command** | `alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port $PORT` |
    | **Instance Type** | Free |
 
-### 5c. Add environment variables
+### 3c. Add environment variables
 
 In the same setup screen (or later under **Environment → Environment Variables**), add the following. Click **Add Environment Variable** for each:
 
@@ -183,36 +156,36 @@ In the same setup screen (or later under **Environment → Environment Variables
 | `DATABASE_URL` | Your `postgresql+asyncpg://...` string from Step 1c |
 | `SUPABASE_URL` | Your Supabase project URL from Step 1b |
 | `SUPABASE_JWT_SECRET` | Your JWT secret from Step 1b |
-| `GEMINI_API_KEY` | Your key from Step 2 |
-| `GROQ_API_KEY` | Your key from Step 3 |
-| `COHERE_API_KEY` | Your key from Step 4 |
+| `ANTHROPIC_API_KEY` | Your key from Step 2 |
+| `CLAUDE_MODEL` | `claude-haiku-5-5` |
+| `AI_MONTHLY_BUDGET_USD` | Dollars per month, e.g. `1` |
 | `ENVIRONMENT` | `production` |
-| `ALLOWED_ORIGINS` | Your Vercel frontend URL — you'll get this in Step 6, so come back and add it after |
+| `ALLOWED_ORIGINS` | Your Vercel frontend URL — you'll get this in Step 4, so come back and add it after |
 
 > `ALLOWED_ORIGINS` accepts a comma-separated list. If you have a custom domain, include both:
 > `https://my-app.vercel.app,https://expenses.mydomain.com`
 
 4. Click **Create Web Service**. Render will build and deploy automatically. The first deploy takes ~3 minutes.
 
-### 5d. Copy your backend URL
+### 3d. Copy your backend URL
 
 Once deployed, Render shows a public URL at the top of the service page:
 ```
 https://expense-tracker-api.onrender.com
 ```
-Save this — you'll need it in Step 6.
+Save this — you'll need it in Step 4.
 
 > **Note on free tier:** Render's free tier spins down services after 15 minutes of inactivity. The first request after idle takes ~30 seconds to wake up. A paid plan ($7/month) keeps it always on.
 
 ---
 
-## Step 6 — Deploy the Frontend on Vercel
+## Step 4 — Deploy the Frontend on Vercel
 
-### 6a. Create a Vercel account
+### 4a. Create a Vercel account
 
 1. Go to [https://vercel.com](https://vercel.com) and sign up. GitHub sign-in is easiest.
 
-### 6b. Import the project
+### 4b. Import the project
 
 1. In the Vercel dashboard, click **Add New → Project**.
 2. Import your GitHub repository.
@@ -225,7 +198,7 @@ Save this — you'll need it in Step 6.
    | **Build Command** | `npm run build` (auto-detected) |
    | **Output Directory** | `dist` (auto-detected) |
 
-### 6c. Add environment variables
+### 4c. Add environment variables
 
 Before clicking **Deploy**, expand the **Environment Variables** section and add:
 
@@ -233,11 +206,11 @@ Before clicking **Deploy**, expand the **Environment Variables** section and add
 |---|---|
 | `VITE_SUPABASE_URL` | Your Supabase project URL from Step 1b |
 | `VITE_SUPABASE_ANON_KEY` | Your Supabase anon key from Step 1b |
-| `VITE_API_URL` | Your Render backend URL from Step 5d with `/api` appended: `https://expense-tracker-api.onrender.com/api` |
+| `VITE_API_URL` | Your Render backend URL from Step 3d with `/api` appended: `https://expense-tracker-api.onrender.com/api` |
 
 4. Click **Deploy**. Build takes ~1 minute.
 
-### 6d. Update ALLOWED_ORIGINS on Render
+### 4d. Update ALLOWED_ORIGINS on Render
 
 Once Vercel finishes, copy your frontend URL (e.g. `https://my-app.vercel.app`).
 
@@ -245,13 +218,13 @@ Go back to Render → your service → **Environment**, update `ALLOWED_ORIGINS`
 
 ---
 
-## Step 7 — First Launch & Seed Data
+## Step 5 — First Launch & Seed Data
 
-### 7a. Confirm migrations ran
+### 5a. Confirm migrations ran
 
 The database tables are created automatically when the backend starts (the start command runs `alembic upgrade head`). After the first Render deploy completes successfully, your database is ready.
 
-### 7b. Seed the default categories
+### 5b. Seed the default categories
 
 The app needs a set of categories and subcategories before you can start categorizing transactions. You run this seed script once from your local machine.
 
@@ -289,7 +262,7 @@ The app needs a set of categories and subcategories before you can start categor
 
 > **Customize first:** Before running, open `seed_categories.py` and edit the `SEED` list to match your own spending categories. See [Customizing Categories](#customizing-categories) below.
 
-### 7c. Log in
+### 5c. Log in
 
 Open your Vercel frontend URL in a browser and log in with the email and password you created in Step 1e. You're ready to start importing transactions.
 
@@ -333,9 +306,9 @@ uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 DATABASE_URL=postgresql+asyncpg://postgres:password@localhost:5432/expense_tracker
 SUPABASE_URL=https://your-project.supabase.co
 SUPABASE_JWT_SECRET=your-jwt-secret
-GEMINI_API_KEY=your-gemini-key
-GROQ_API_KEY=your-groq-key
-COHERE_API_KEY=your-cohere-key
+ANTHROPIC_API_KEY=your-claude-key
+CLAUDE_MODEL=claude-haiku-5-5
+AI_MONTHLY_BUDGET_USD=1
 ENVIRONMENT=development
 ```
 
@@ -397,9 +370,9 @@ The seed script is safe to re-run — it skips anything that already exists.
 | `DATABASE_URL` | Yes | PostgreSQL connection string. Must start with `postgresql+asyncpg://`. |
 | `SUPABASE_URL` | Yes | Your Supabase project URL (e.g. `https://xxxx.supabase.co`). |
 | `SUPABASE_JWT_SECRET` | Yes | JWT secret from Supabase → Project Settings → API → JWT Settings. |
-| `GEMINI_API_KEY` | Yes | Google AI Studio API key. Used for merchant normalization and as fallback for other AI tasks. |
-| `GROQ_API_KEY` | No | Groq API key. Used for category suggestions. Falls back to Gemini if not set. |
-| `COHERE_API_KEY` | No | Cohere API key. Used for recurring transaction detection. Falls back to Gemini if not set. |
+| `ANTHROPIC_API_KEY` | For AI | Claude API key. Without it the AI features stop and the rest of the app works. |
+| `CLAUDE_MODEL` | For AI | Model ID, e.g. `claude-haiku-5-5`. It has to have a price in `app/services/ai_usage.py`, or no call is made. |
+| `AI_MONTHLY_BUDGET_USD` | For AI | Spending cap in dollars per calendar month (UTC), e.g. `1`. |
 | `PLAID_CLIENT_ID` | No | Plaid client ID. Without it the Plaid endpoints are disabled and import is CSV-only. |
 | `PLAID_SECRET` | No | Plaid secret for the environment named in `PLAID_ENV`. |
 | `PLAID_ENV` | No | `sandbox` (default) or `production`. |

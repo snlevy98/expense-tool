@@ -578,7 +578,8 @@ async def _apply_sync_updates(
     if new_txns:
         new_txn_ids = [t.id for t in new_txns]
         asyncio.create_task(_detect_recurring_by_ids(new_txn_ids))
-        asyncio.create_task(run_background_enrichment(new_txns))
+    # Even with nothing new: an earlier run may have left rows waiting.
+    asyncio.create_task(run_background_enrichment())
 
     logger.info(
         "Plaid sync for %s: +%d added, ~%d modified, -%d removed, "

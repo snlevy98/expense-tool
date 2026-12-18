@@ -14,6 +14,7 @@ DB-level lifecycle the pure-math tests can't reach:
 all months are positioned relative to a frozen "today" of June 2026.
 """
 
+from datetime import date, datetime, timezone
 from decimal import Decimal
 
 import pytest
@@ -337,3 +338,31 @@ class TestReconcile:
             select(func.count()).select_from(SavedBalanceEvent)
         )
         assert count == 0
+
+
+async def test_several_months_settle_again_oldest_first(
+    db_session, make_account, make_category, make_subcategory, make_budget,
+    make_budget_month, make_transaction,
+):
+    """An overage draws on what earlier months left, so the order changes the
+    result. Twelve budgets, because any other order could be right by luck."""
+    account, category = await make_account(), await make_category()
+    for month in (5, 6):
+        await make_budget_month(month, 2031, settled_at=datetime.now(timezone.utc))
+    subs, changes = [], []
+    for n in range(12):
+        sub = await make_subcategory(category, f"Sub {n}")
+        subs.append(sub)
+        db_session.add(SavedBalance(subcategory_id=sub.id, balance=0))
+        for month in (5, 6):
+            await make_budget(category, sub, month, 2031, 50)
+        # May comes out $50 under its cap and June $30 over.
+        june = await make_transaction(account, sub, "2031-06-10", D(80))
+        changes += [
+            budget_lifecycle.budget_snapshot(june),
+            {"subcategory_id": sub.id, "transaction_date": date(2031, 5, 10)},
+        ]
+    await db_session.flush()
+    await budget_lifecycle.reconcile_transaction_change(db_session, changes)
+    balances = [(await db_session.get(SavedBalance, sub.id)).balance for sub in subs]
+    assert balances == [D(20)] * 12

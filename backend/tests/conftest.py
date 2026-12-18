@@ -17,10 +17,12 @@ flushes (never commits), so a single outer transaction cleanly contains it.
 """
 
 import os
+import socket
 import subprocess
 import sys
 import uuid
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 import pytest_asyncio
@@ -36,8 +38,35 @@ TEST_DATABASE_URL = os.environ.get(
 )
 
 
+# Before anything imports the app: backend/.env may hold the hosted database's
+# login, and code that opens its own session would otherwise connect to it.
+os.environ["DATABASE_URL"] = TEST_DATABASE_URL
+
+
+@pytest.fixture(autouse=True)
+def no_real_claude(monkeypatch):
+    """backend/.env may hold a real key as well. No test may spend it."""
+    from app.config import settings
+    from app.services import claude_client
+
+    def refuse(api_key):
+        raise AssertionError("a test tried to call Claude for real")
+
+    monkeypatch.setattr(settings, "ANTHROPIC_API_KEY", "")
+    monkeypatch.setattr(claude_client, "_client", refuse)
+
+
 def _skip_if_no_db():
     return pytest.mark.skip(reason="test Postgres unavailable")
+
+
+def _server_is_up() -> bool:
+    url = urlsplit(TEST_DATABASE_URL)
+    try:
+        socket.create_connection((url.hostname, url.port or 5432), timeout=5).close()
+        return True
+    except OSError:
+        return False
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -53,10 +82,10 @@ def _migrate_test_db():
         text=True,
     )
     if result.returncode != 0:
-        pytest.skip(
-            "Could not migrate test DB (is docker-compose.test.yml up?).\n"
-            f"alembic stderr:\n{result.stderr}"
-        )
+        if _server_is_up():
+            # A broken migration, or settings that keep the app from loading.
+            pytest.fail(f"Could not migrate the test DB:\n{result.stderr}", pytrace=False)
+        pytest.skip("test Postgres unavailable (is docker-compose.test.yml up?)")
     yield
 
 

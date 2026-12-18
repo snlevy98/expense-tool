@@ -193,7 +193,6 @@ async def training_data_stats(
             "min_train_rows": categorize.MIN_TRAIN_ROWS,
             "subcategory_min_examples": categorize.SUBCATEGORY_MIN_EXAMPLES,
             "category_confidence": categorize.CATEGORY_CONFIDENCE_THRESHOLD,
-            "subcategory_confidence": categorize.SUBCATEGORY_CONFIDENCE_THRESHOLD,
         },
     }
 

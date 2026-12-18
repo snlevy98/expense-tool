@@ -34,7 +34,7 @@ def stub_ai(monkeypatch):
             async def _ok(context):
                 return (
                     {sid: {"amount": amt, "rationale": "stub"} for sid, amt in amount_map.items()},
-                    "groq",
+                    "claude",
                 )
             monkeypatch.setattr(budget_service.ai_service, "suggest_budget_v2", _ok)
     return _install
@@ -95,7 +95,7 @@ class TestSanitization:
         resp = await budget_service.suggest_budget_v2(db_session, 6, 2026)
 
         assert resp.source == "ai"
-        assert resp.provider == "groq"
+        assert resp.provider == "claude"
         assert _row(resp, sub.id).suggested_amount == D("300")
 
     async def test_ai_amount_rounded_to_5(
@@ -161,7 +161,7 @@ class TestSeasonality:
         captured = {}
         async def _capture(context):
             captured["context"] = context
-            return ({}, "groq")
+            return ({}, "claude")
         monkeypatch.setattr(budget_service.ai_service, "suggest_budget_v2", _capture)
         return captured
 

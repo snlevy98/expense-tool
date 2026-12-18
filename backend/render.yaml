@@ -12,8 +12,12 @@ services:
         sync: false
       - key: SUPABASE_JWT_SECRET
         sync: false
-      - key: GEMINI_API_KEY
+      - key: ANTHROPIC_API_KEY
         sync: false
+      - key: CLAUDE_MODEL
+        value: claude-haiku-5-5
+      - key: AI_MONTHLY_BUDGET_USD
+        value: "1"
       - key: ALLOWED_ORIGINS
         sync: false
       - key: ENVIRONMENT

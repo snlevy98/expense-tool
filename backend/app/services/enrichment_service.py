@@ -1,32 +1,50 @@
 """
-Background AI enrichment service.
+Background AI enrichment: readable merchant names and category suggestions.
 
-Runs after import confirm (for transactions not yet enriched by the frontend)
-or on demand via POST /api/transactions/enrich-pending.
+A run works through every transaction that is waiting, whoever asked for it. It
+is started after a bank sync, after a CSV import, and by the Auto-categorize
+button (POST /api/transactions/enrich-pending). Asking while one is running
+makes it go round again, so nothing that arrives meanwhile is missed.
+
+A row is done (ai_enriched) only once it has a suggestion or someone filed it.
+Anything else leaves it waiting, with the reason and time on the row, where
+GET /api/transactions/enrich-status can show them after a restart.
 """
 
 import asyncio
 import logging
 import uuid
-from collections import defaultdict
+from dataclasses import dataclass
 
-from sqlalchemy import select
-from sqlalchemy.orm import selectinload
+from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import AsyncSessionLocal
-from app.models.category import Category
 from app.models.transaction import Transaction
-from app.services import ai_service, budget_lifecycle, budget_service
+from app.services import ai_service, ai_usage, budget_lifecycle, budget_service, suggestions
+from app.services.claude_client import ClaudeStopped, settings_problem
+from app.services.suggestions import MAX_ATTEMPTS, Context, Outcome
 
 logger = logging.getLogger(__name__)
 
-# One enrichment run at a time — prevents duplicate AI calls when the
-# Auto-categorize button is clicked multiple times before the task finishes.
+NO_ANSWER = "Claude gave no usable answer for this transaction"
+
+# One run at a time. A second request sets _again instead of running.
 _enrichment_lock = asyncio.Lock()
+_again = False
 
 # Progress counters — updated during a run, reset when a new run starts.
 _enrichment_total: int = 0
 _enrichment_processed: int = 0
+
+# Not finished, and not handled by the Amazon flow, which names its rows "Amazon".
+_UNFINISHED = and_(
+    Transaction.ai_enriched.is_(False),
+    Transaction.category_id.is_(None),
+    Transaction.merchant_name != "Amazon",
+)
+WAITING = and_(_UNFINISHED, Transaction.enrich_attempts < MAX_ATTEMPTS)
+GIVEN_UP = and_(_UNFINISHED, Transaction.enrich_attempts >= MAX_ATTEMPTS)
 
 
 def is_enrichment_running() -> bool:
@@ -34,242 +52,277 @@ def is_enrichment_running() -> bool:
     return _enrichment_lock.locked()
 
 
-def get_enrichment_progress() -> dict:
-    """Return current enrichment progress (safe to call from any context)."""
+async def get_enrichment_status(db: AsyncSession) -> dict:
+    """Progress of the current run, what is left, and why."""
+    waiting, given_up = (
+        await db.execute(
+            select(
+                func.count().filter(WAITING), func.count().filter(GIVEN_UP)
+            ).select_from(Transaction)
+        )
+    ).one()
+    last = (
+        await db.execute(
+            select(Transaction.enrich_error, Transaction.enrich_error_at)
+            .where(_UNFINISHED, Transaction.enrich_error.isnot(None))
+            .order_by(Transaction.enrich_error_at.desc())
+            .limit(1)
+        )
+    ).first()
+    cap = ai_usage.monthly_cap()
     return {
         "running": _enrichment_lock.locked(),
         "processed": _enrichment_processed,
         "total": _enrichment_total,
+        "waiting": waiting,
+        "given_up": given_up,
+        "last_error": last.enrich_error if last else None,
+        "last_error_at": last.enrich_error_at if last else None,
+        "settings_problem": settings_problem(),
+        "month_spend_usd": float(await ai_usage.month_spend()),
+        "monthly_cap_usd": None if cap is None else float(cap),
     }
 
 
-def _is_amazon(raw: str) -> bool:
-    upper = (raw or "").upper()
-    return "AMAZON" in upper or "AMZN" in upper
+async def retry_waiting(db: AsyncSession) -> int:
+    """Give rows that ran out of attempts a fresh start. Returns how many rows
+    are now waiting. The caller commits."""
+    await db.execute(
+        update(Transaction).where(GIVEN_UP).values(enrich_attempts=0)
+        .execution_options(synchronize_session=False)
+    )
+    return await db.scalar(select(func.count()).select_from(Transaction).where(WAITING))
 
 
-async def run_background_enrichment(transactions: list[Transaction]) -> None:
-    """
-    Fire-and-forget: normalize merchant names + suggest categories for unenriched rows.
-
-    Opens its own DB session — safe to call with asyncio.create_task after a request
-    has flushed. Acquires a module-level lock so concurrent calls (e.g. from spam-
-    clicking Auto-categorize) skip immediately rather than making duplicate AI calls.
-    On RateLimitError, commits any partial progress and returns; those rows stay
-    ai_enriched=False so the user can retry later.
-    """
-    if not transactions:
-        return
-
+async def run_background_enrichment() -> None:
+    """Fire-and-forget: opens its own sessions and never raises. Commit new
+    rows before calling this, or the run won't see them."""
+    global _again, _enrichment_total, _enrichment_processed
     if _enrichment_lock.locked():
-        logger.info(
-            "Enrichment already in progress — skipping duplicate task (%d txns)",
-            len(transactions),
-        )
+        _again = True
+        return
+    async with _enrichment_lock:
+        _enrichment_total = _enrichment_processed = 0
+        while True:
+            _again = False
+            try:
+                await _work_through_waiting()
+            except Exception as exc:
+                logger.exception("Background enrichment failed")
+                await _note_error(exc)
+            if not _again:
+                return
+
+
+# ---------------------------------------------------------------------------
+# One pass over everything waiting
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class _Row:
+    """A waiting transaction as it was when the run read it."""
+
+    id: uuid.UUID
+    merchant_name: str
+    raw_description: str
+    amount: str
+    attempts: int
+
+
+async def _work_through_waiting() -> None:
+    global _enrichment_total, _enrichment_processed
+    async with AsyncSessionLocal() as db:
+        await _finish_rows_that_need_no_ai(db)
+        await db.commit()
+        rows = [
+            _Row(r.id, r.merchant_name, r.raw_description, str(r.amount), r.enrich_attempts)
+            for r in await db.execute(
+                select(
+                    Transaction.id,
+                    Transaction.merchant_name,
+                    Transaction.raw_description,
+                    Transaction.amount,
+                    Transaction.enrich_attempts,
+                )
+                .where(WAITING)
+                .order_by(Transaction.transaction_date.desc(), Transaction.id)
+            )
+        ]
+        if not rows:
+            return
+        context = await suggestions.load_context(db)
+    if not context.categories:
+        logger.warning("There are no active categories to suggest from")
         return
 
-    txn_ids = [t.id for t in transactions]
-
-    async with _enrichment_lock:
-        global _enrichment_total, _enrichment_processed
-        _enrichment_total = len(txn_ids)
-        _enrichment_processed = 0
-        logger.info("Background enrichment starting for %d transactions", len(txn_ids))
+    _enrichment_total = _enrichment_processed + len(rows)
+    logger.info("Background enrichment starting for %d transactions", len(rows))
+    stopped: ClaudeStopped | None = None
+    settled = 0
+    for batch in ai_service.batches(rows):
         try:
-            async with AsyncSessionLocal() as db:
-                # Re-fetch with our own session (caller's session may already be closed)
-                result = await db.execute(
-                    select(Transaction).where(Transaction.id.in_(txn_ids))
-                )
-                db_txns = result.scalars().all()
-                if not db_txns:
-                    return
+            done, stopped = await _enrich_batch(batch, context, stopped)
+            settled += done
+        except Exception as exc:
+            # This batch stays waiting. Don't let it hold up the others.
+            logger.exception("An enrichment batch failed")
+            await _note_error(exc, [r.id for r in batch])
+        _enrichment_processed += len(batch)
+    if stopped:
+        logger.warning(
+            "Background enrichment stopped asking Claude: %s. %d of %d rows settled, "
+            "the rest stay waiting.", stopped.text, settled, len(rows),
+        )
+    else:
+        logger.info("Background enrichment complete: %d of %d rows settled", settled, len(rows))
 
-                # Load categories
-                cat_result = await db.execute(
-                    select(Category).options(selectinload(Category.subcategories))
-                )
-                categories = cat_result.scalars().all()
-                category_dicts = [
-                    {
-                        "id": str(c.id),
-                        "name": c.name,
-                        "subcategories": [{"id": str(s.id), "name": s.name} for s in c.subcategories],
-                    }
-                    for c in categories
+
+async def _finish_rows_that_need_no_ai(db: AsyncSession) -> None:
+    """Amazon charges get their name and wait for their own flow. Rows someone
+    filed before a suggestion arrived are simply done."""
+    # updated_at is when someone last changed the row, so it stays as it is.
+    done = {"ai_enriched": True, "enrich_error": None, "enrich_error_at": None,
+            "updated_at": Transaction.updated_at}
+    raw = func.upper(Transaction.raw_description)
+    await db.execute(
+        update(Transaction)
+        .where(
+            Transaction.ai_enriched.is_(False),
+            Transaction.category_id.is_(None),
+            or_(raw.contains("AMAZON"), raw.contains("AMZN")),
+            # Not the pieces of an order that was already split into its items.
+            Transaction.split_parent_id.is_(None),
+            Transaction.bank_amount.is_(None),
+            Transaction.import_source != "amazon_itemization",
+        )
+        .values(merchant_name="Amazon", **done)
+        .execution_options(synchronize_session=False)
+    )
+    await db.execute(
+        update(Transaction)
+        .where(
+            Transaction.ai_enriched.is_(False),
+            Transaction.category_id.isnot(None),
+            Transaction.merchant_name != "Amazon",
+        )
+        .values(**done)
+        .execution_options(synchronize_session=False)
+    )
+
+
+async def _enrich_batch(
+    rows: list[_Row], context: Context, stopped: ClaudeStopped | None
+) -> tuple[int, ClaudeStopped | None]:
+    """Returns how many rows were settled, and why Claude can't be asked."""
+    names: dict[int, str] = {}
+    if stopped is None:
+        try:
+            names = await ai_service.clean_merchant_names(
+                [
+                    {"raw_description": r.raw_description, "merchant_name": r.merchant_name}
+                    for r in rows
                 ]
-
-                examples_text = await _build_examples_text(db, category_dicts)
-
-                amazon_txns = [t for t in db_txns if _is_amazon(t.raw_description)]
-                regular_txns = [t for t in db_txns if not _is_amazon(t.raw_description)]
-
-                # Amazon: normalize name, mark enriched — no AI category suggestion needed
-                for t in amazon_txns:
-                    t.merchant_name = "Amazon"
-                    t.ai_enriched = True
-
-                # Commit Amazon rows immediately so they're never lost
-                if amazon_txns:
-                    await db.commit()
-                    _enrichment_processed += len(amazon_txns)
-
-                if regular_txns:
-                    # Process chunk-by-chunk: normalize → suggest → mark enriched → commit.
-                    # Each committed chunk is fully enriched; if a rate limit fires mid-run
-                    # the already-committed chunks are safe and only the remaining ones
-                    # stay ai_enriched=False for the next retry.
-                    CHUNK = ai_service._NORMALIZE_CHUNK  # 20 — fits in one API call each step
-                    enriched_count = 0
-
-                    for chunk_start in range(0, len(regular_txns), CHUNK):
-                        chunk = regular_txns[chunk_start : chunk_start + CHUNK]
-
-                        try:
-                            # Step 1: normalize merchant names for this chunk
-                            descriptions = [t.raw_description for t in chunk]
-                            normalized = await ai_service.normalize_merchant_names_batch(descriptions)
-                            for txn, name in zip(chunk, normalized):
-                                if name:
-                                    txn.merchant_name = name
-
-                            # Pause between normalization and categorization
-                            await asyncio.sleep(3)
-
-                            # Step 2: suggest categories for this chunk (local indices 0..N-1)
-                            txn_dicts = [
-                                {
-                                    "index": i,
-                                    "raw_description": t.raw_description,
-                                    "merchant_name": t.merchant_name,
-                                    "amount": str(t.amount),
-                                }
-                                for i, t in enumerate(chunk)
-                            ]
-                            suggestions = await ai_service.suggest_categories(
-                                txn_dicts, category_dicts, examples_text=examples_text
-                            )
-                            s_map = {s["index"]: s for s in suggestions if isinstance(s, dict)}
-
-                            # Setting an AI suggestion moves unreviewed spend
-                            # into a budget (effective categorization), so
-                            # settled months need reconciling like any other
-                            # budget-relevant mutation (FR-4.4).
-                            snapshots: list[dict] = []
-                            for i, txn in enumerate(chunk):
-                                s = s_map.get(i, {})
-                                before = budget_lifecycle.budget_snapshot(txn)
-                                try:
-                                    if s.get("category_id"):
-                                        txn.ai_suggested_category_id = uuid.UUID(s["category_id"])
-                                    if s.get("subcategory_id"):
-                                        txn.ai_suggested_subcategory_id = uuid.UUID(s["subcategory_id"])
-                                except (ValueError, AttributeError):
-                                    pass
-                                txn.ai_enriched = True
-                                snapshots += [before, budget_lifecycle.budget_snapshot(txn)]
-
-                            await budget_lifecycle.reconcile_transaction_change(
-                                db, snapshots
-                            )
-
-                            # Re-apply exclusion rules now that merchant names are
-                            # normalized, so merchant-match rules catch the
-                            # late-normalized names (FR-4.3).
-                            await budget_service.apply_exclusion_rules(db, chunk)
-
-                            # Commit this chunk — fully enriched rows are now persisted
-                            await db.commit()
-                            enriched_count += len(chunk)
-                            _enrichment_processed += len(chunk)
-                            logger.info(
-                                "Enrichment chunk committed: %d/%d regular txns done",
-                                enriched_count,
-                                len(regular_txns),
-                            )
-
-                            # Pause between chunks — 12s keeps Gemini under 5 RPM
-                            # (one normalize call per chunk; 60s / 5 RPM = 12s minimum gap)
-                            if chunk_start + CHUNK < len(regular_txns):
-                                await asyncio.sleep(12)
-
-                        except ai_service.RateLimitError:
-                            logger.warning(
-                                "Background enrichment rate-limited after %d/%d regular txns "
-                                "— remaining %d rows stay unenriched for next retry",
-                                enriched_count,
-                                len(regular_txns),
-                                len(regular_txns) - enriched_count,
-                            )
-                            return
-
-                logger.info(
-                    "Background enrichment complete: %d regular, %d Amazon",
-                    len(regular_txns),
-                    len(amazon_txns),
-                )
-
-        except Exception:
-            logger.exception("Background enrichment failed")
-
-
-async def _build_examples_text(db, category_dicts: list[dict]) -> str:
-    """
-    Build the few-shot categorization examples string from recent user-confirmed
-    transactions. Prioritises cases where the user corrected the AI suggestion.
-    """
-    try:
-        ex_result = await db.execute(
-            select(
-                Transaction.merchant_name,
-                Transaction.category_id,
-                Transaction.subcategory_id,
-                Transaction.ai_suggested_category_id,
-                Transaction.updated_at,
             )
-            .where(Transaction.category_id.isnot(None))
-            .where(Transaction.merchant_name.isnot(None))
-            .order_by(Transaction.updated_at.desc())
-            .limit(300)
+        except ClaudeStopped as exc:
+            stopped = exc
+    outcomes, stopped = await suggestions.suggest(
+        [
+            {
+                "merchant_name": names.get(i, r.merchant_name),
+                "raw_description": r.raw_description,
+                "amount": r.amount,
+                "attempts": r.attempts,
+            }
+            for i, r in enumerate(rows)
+        ],
+        context,
+        stopped=stopped,
+    )
+    async with AsyncSessionLocal() as db:
+        settled = await _save(db, rows, names, outcomes, stopped)
+        await db.commit()
+    return settled, stopped
+
+
+async def _save(
+    db: AsyncSession,
+    rows: list[_Row],
+    names: dict[int, str],
+    outcomes: list[Outcome],
+    stopped: ClaudeStopped | None,
+) -> int:
+    """Asking took a while, so look at each row again, under a lock, and leave
+    alone anything someone has dealt with since."""
+    result = await db.execute(
+        select(Transaction)
+        .where(Transaction.id.in_([r.id for r in rows]))
+        .order_by(Transaction.id)
+        .with_for_update()
+    )
+    current = {t.id: t for t in result.scalars()}
+    settled: list[Transaction] = []
+    snapshots: list[dict] = []
+    for i, (row, outcome) in enumerate(zip(rows, outcomes)):
+        txn = current.get(row.id)
+        if txn is None or txn.ai_enriched:
+            continue
+        if txn.category_id is not None:
+            txn.ai_enriched = True
+            txn.enrich_error = txn.enrich_error_at = None
+            continue
+        if outcome.failed:
+            txn.enrich_attempts += 1
+        if outcome.suggestion is None:
+            txn.enrich_error = (
+                NO_ANSWER if outcome.failed else stopped.text[:200] if stopped else None
+            )
+            txn.enrich_error_at = func.now() if txn.enrich_error else None
+            continue
+
+        before = budget_lifecycle.budget_snapshot(txn)
+        txn.ai_suggested_category_id, txn.ai_suggested_subcategory_id = (
+            suggestions.top_ids(outcome.suggestion)
         )
-        ex_rows = ex_result.all()
+        txn.suggestion = outcome.suggestion
+        txn.suggestion_sure = outcome.sure
+        if i in names and txn.merchant_name == row.merchant_name:
+            txn.merchant_name = names[i]
+        txn.ai_enriched = True
+        txn.enrich_error = txn.enrich_error_at = None
+        settled.append(txn)
+        snapshots += [before, budget_lifecycle.budget_snapshot(txn)]
 
-        # User corrections first
-        ex_rows = sorted(
-            ex_rows,
-            key=lambda r: 0 if (
-                r.ai_suggested_category_id and r.category_id != r.ai_suggested_category_id
-            ) else 1,
-        )
+    # These sessions don't flush by themselves, and the recompute below reads
+    # what was spent from the database.
+    await db.flush()
+    # Setting an AI suggestion moves unreviewed spend into a budget (effective
+    # categorization), so settled months need reconciling like any other
+    # budget-relevant mutation (FR-4.4).
+    await budget_lifecycle.reconcile_transaction_change(db, snapshots)
+    # Re-apply exclusion rules now that merchant names are normalized, so
+    # merchant-match rules catch the late-normalized names (FR-4.3).
+    await budget_service.apply_exclusion_rules(db, settled)
+    return len(settled)
 
-        cat_name_map = {c["id"]: c["name"] for c in category_dicts}
-        subcat_name_map = {
-            s["id"]: s["name"]
-            for c in category_dicts
-            for s in c["subcategories"]
-        }
-        seen: set[str] = set()
-        per_cat: dict[str, int] = defaultdict(int)
-        lines: list[str] = []
 
-        for row in ex_rows:
-            key = row.merchant_name.strip().lower()
-            cat_key = str(row.category_id)
-            if key in seen or per_cat[cat_key] >= 3:
-                continue
-            cat_name = cat_name_map.get(cat_key, "")
-            if not cat_name:
-                continue
-            sub_name = subcat_name_map.get(str(row.subcategory_id or ""), "")
-            label = f"{cat_name} > {sub_name}" if sub_name else cat_name
-            lines.append(f'  - "{row.merchant_name}" → {label}')
-            seen.add(key)
-            per_cat[cat_key] += 1
-            if len(lines) >= 25:
-                break
-
-        return "\n".join(lines)
-
+async def _note_error(exc: Exception, ids: list[uuid.UUID] | None = None) -> None:
+    """Put an unexpected failure on the rows it left waiting. Only the kind of
+    error: its message can hold transaction text."""
+    if ids is None:
+        which = WAITING
+    else:
+        which = and_(_UNFINISHED, Transaction.id.in_(ids))
+    try:
+        async with AsyncSessionLocal() as db:
+            await db.execute(
+                update(Transaction)
+                .where(which)
+                .values(
+                    enrich_error=f"Enrichment failed ({type(exc).__name__})"[:200],
+                    enrich_error_at=func.now(),
+                )
+                .execution_options(synchronize_session=False)
+            )
+            await db.commit()
     except Exception:
-        logger.exception("Failed to build examples text for background enrichment")
-        return ""
+        logger.exception("Could not record the enrichment failure")

@@ -129,7 +129,7 @@ class BudgetSuggestionItem(BaseModel):
 
 class BudgetSuggestResponse(BaseModel):
     source: Literal["ai", "heuristic"]
-    provider: str | None = None       # "groq" | "gemini" | None (heuristic)
+    provider: str | None = None       # "claude" | None (heuristic)
     month: int
     year: int
     months_analyzed: int

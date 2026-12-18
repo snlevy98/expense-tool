@@ -191,6 +191,18 @@ async def _seed(conn) -> None:
         await conn.execute(sql, *args)
 
 
+async def _seed_later_tables() -> None:
+    """A row in each table that later migrations add, written by the app's login."""
+    conn = await _connect(user=APP, password="app")
+    try:
+        await conn.execute(
+            "INSERT INTO ai_usage (id, feature, model, cost_usd, outcome)"
+            " VALUES ($1, 'categories', 'made-up', 0.01, 'ok')", uuid.uuid4(),
+        )
+    finally:
+        await conn.close()
+
+
 async def _snapshot() -> dict:
     """Who can do what, asked of Postgres and then actually tried."""
     conn = await _connect()
@@ -267,6 +279,7 @@ def hosted(_migrate_test_db):
         asyncio.run(_open_up_like_hosted())
         before = asyncio.run(_snapshot())
         log = _alembic("upgrade", "head")
+        asyncio.run(_seed_later_tables())
         yield {"before": before, "after": asyncio.run(_snapshot()), "log": log}
     finally:
         asyncio.run(_clean_up())
@@ -284,6 +297,16 @@ def test_the_copy_really_starts_open(hosted):
         for table in HOSTED_TABLES:
             assert before["works"][role, table] == {"SELECT", "INSERT", "UPDATE", "DELETE"}
             assert before["rows"][role, table] >= 1
+
+
+def test_every_table_is_covered_including_later_ones(hosted):
+    """The tests below go through this list, so a table missing from it would
+    pass unseen."""
+    import app.models  # noqa: F401 — registers every model
+    from app.db.base import Base
+
+    assert hosted["after"]["tables"] == set(Base.metadata.tables) | {"alembic_version"}
+    assert "ai_usage" in hosted["after"]["tables"]
 
 
 @pytest.mark.parametrize("role", PUBLIC_ROLES)
@@ -345,6 +368,27 @@ def test_sage_reads_exactly_what_it_read_before(hosted):
         assert after["privileges"][key] == before["privileges"][key]
         assert after["rows"].get(key) == before["rows"].get(key)
     assert all(after["rows"]["assistant_ro", t] >= 1 for t in READER_TABLES)
+
+
+def test_sage_was_given_nothing_new(hosted):
+    """The cost log above all: no grant, and no policy that would let one work."""
+    after = hosted["after"]
+    for table in after["tables"] - READER_TABLES:
+        assert after["privileges"]["assistant_ro", table] == set(), table
+        assert after["works"]["assistant_ro", table] == set(), table
+
+
+async def test_the_cost_log_is_locked_twice(hosted):
+    conn = await _connect()
+    try:
+        assert await conn.fetchval(
+            "SELECT relrowsecurity FROM pg_class WHERE oid = 'ai_usage'::regclass"
+        )
+        assert await conn.fetchval(
+            "SELECT count(*) FROM pg_policies WHERE tablename = 'ai_usage'"
+        ) == 0
+    finally:
+        await conn.close()
 
 
 # ---------------------------------------------------------------------------

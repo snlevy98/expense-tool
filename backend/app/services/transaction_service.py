@@ -185,10 +185,13 @@ async def update_transaction(
     await db.flush()
     await db.refresh(txn)
 
-    # Re-settle any settled months this edit touched (FR-4.4)
-    await budget_lifecycle.reconcile_transaction_change(
-        db, [before, budget_lifecycle.budget_snapshot(txn)]
-    )
+    # Re-settle any settled months this edit touched (FR-4.4). Confirming a
+    # suggestion as it stands touches none: the charge already counted there.
+    # Recomputing anyway could still lower a saved balance, by drawing an old
+    # overage the balance couldn't cover when the month closed.
+    after = budget_lifecycle.budget_snapshot(txn)
+    if after != before:
+        await budget_lifecycle.reconcile_transaction_change(db, [before, after])
     return _to_transaction_out(txn)
 
 

@@ -7,7 +7,6 @@ so tests never write to the real backend/models/categorize/ directory.
 
 from __future__ import annotations
 
-import asyncio
 import uuid
 
 import pytest
@@ -160,116 +159,99 @@ def test_train_overall_accuracy_reasonable(trained):
 
 
 # ---------------------------------------------------------------------------
-# Inference — known merchants
+# Scoring, with a model that lives in memory only
 # ---------------------------------------------------------------------------
 
 
-def test_predict_known_merchants(trained, categories):
-    g_id, d_id, gas_id, _inc_id = (c["id"] for c in categories)
-    txns = [
-        _txn("Whole Foods Market", "WHOLEFDS NEW STORE", "92.10", index=0),
-        _txn("Starbucks", "SQ *STARBUCKS DOWNTOWN", "6.50", index=1),
-        _txn("Shell", "SHELL OIL 777", "48.00", index=2),
-    ]
-    results = asyncio.run(categorize.suggest_categories(txns, categories))
-    assert len(results) == 3
-    assert results[0]["category_id"] == g_id
-    assert results[1]["category_id"] == d_id
-    assert results[2]["category_id"] == gas_id
+@pytest.fixture
+def model(tmp_path, monkeypatch, training_data):
+    monkeypatch.setattr(categorize, "MODEL_DIR", tmp_path)
+    trained = categorize.train_in_memory(training_data)
+    assert list(tmp_path.iterdir()) == []  # nothing written to disk
+    return trained
 
 
-def test_predict_preserves_index(trained, categories):
-    txns = [_txn("Starbucks", index=42)]
-    results = asyncio.run(categorize.suggest_categories(txns, categories))
-    assert results[0]["index"] == 42
+def _top(suggestion):
+    return suggestion["categories"][0]
 
 
-def test_predict_returns_subcategory_when_trained(trained, categories):
-    """Dining has 2 subcategories with 8 examples each → subcat model trained."""
-    d_id = categories[1]["id"]
-    coffee_id = categories[1]["subcategories"][0]["id"]
-    txns = [_txn("Starbucks", "SQ *STARBUCKS", "5.50", index=0)]
-    results = asyncio.run(categorize.suggest_categories(txns, categories))
-    assert results[0]["category_id"] == d_id
-    assert results[0]["subcategory_id"] == coffee_id
-
-
-def test_predict_subcategory_none_when_category_has_no_subs(trained, categories):
-    """Gas has no subcategories — subcategory_id must be None."""
-    gas_id = categories[2]["id"]
-    txns = [_txn("Shell", "SHELL OIL", "45.00", index=0)]
-    results = asyncio.run(categorize.suggest_categories(txns, categories))
-    assert results[0]["category_id"] == gas_id
-    assert results[0]["subcategory_id"] is None
-
-
-# ---------------------------------------------------------------------------
-# Edge cases
-# ---------------------------------------------------------------------------
-
-
-def test_negative_amount_prefers_income(trained, categories):
-    inc_id = categories[3]["id"]
-    txns = [_txn("Acme Corp Payroll", "ACME PAYROLL", "-2500.00", index=0)]
-    results = asyncio.run(categorize.suggest_categories(txns, categories))
-    assert results[0]["category_id"] == inc_id
-
-
-def test_predict_filters_deleted_category(trained, categories):
-    """If a category was deleted between train and inference, never return it."""
-    gas_id = categories[2]["id"]
-    reduced = [c for c in categories if c["name"] != "Gas"]
-    txns = [_txn("Shell", "SHELL OIL 777", "48.00", index=0)]
-    results = asyncio.run(categorize.suggest_categories(txns, reduced))
-    assert results[0]["category_id"] != gas_id  # never the deleted one
-
-
-def test_predict_low_confidence_returns_none(trained, categories):
-    """Wildly novel merchant should land below the 0.40 threshold or at least
-    not match anything obviously wrong with high confidence."""
-    txns = [_txn("Zxqwvbnm Foreign Co", "ZXQWVBNM 9999", "33.00", index=0)]
-    results = asyncio.run(categorize.suggest_categories(txns, categories))
-    # We don't insist on None — just that the response shape is intact
-    assert "category_id" in results[0]
-    assert "subcategory_id" in results[0]
-
-
-def test_predict_empty_inputs():
-    assert asyncio.run(categorize.suggest_categories([], [{"id": "x", "name": "x"}])) == []
-    assert asyncio.run(categorize.suggest_categories([_txn("x")], [])) == []
-
-
-def test_signature_compat_examples_text_ignored(trained, categories):
-    """Ensure callers passing the legacy `examples_text` arg don't break."""
-    txns = [_txn("Starbucks", "STARBUCKS", "5.00", index=0)]
-    results = asyncio.run(
-        categorize.suggest_categories(txns, categories, examples_text="ignored content")
+def test_known_merchants_get_their_category_and_subcategory(model, categories):
+    groceries, dining, gas, _ = categories
+    results = model.score(
+        [
+            _txn("Whole Foods Market", "WHOLEFDS NEW STORE", "92.10"),
+            _txn("Starbucks", "SQ *STARBUCKS DOWNTOWN", "6.50"),
+            _txn("Shell", "SHELL OIL 777", "48.00"),
+        ],
+        categories,
     )
-    assert len(results) == 1
+    assert [_top(r)["id"] for r in results] == [groceries["id"], dining["id"], gas["id"]]
+    assert _top(results[1])["subs"][0]["id"] == dining["subcategories"][0]["id"]
+    assert all(r["source"] == "model" for r in results)
 
 
-# ---------------------------------------------------------------------------
-# Cold start / fallback
-# ---------------------------------------------------------------------------
+def test_every_active_category_is_scored_best_first(model, categories):
+    (result,) = model.score([_txn("Starbucks", "SQ *STARBUCKS", "5.50")], categories)
+    entries = result["categories"]
+    assert {e["id"] for e in entries} == {c["id"] for c in categories}
+    scores = [e["p"] for e in entries]
+    assert scores == sorted(scores, reverse=True)
+    assert sum(scores) == pytest.approx(1, abs=0.001)
+    dining = next(e for e in entries if e["id"] == categories[1]["id"])
+    assert {s["id"] for s in dining["subs"]} == {s["id"] for s in categories[1]["subcategories"]}
+    assert sum(s["p"] for s in dining["subs"]) == pytest.approx(1, abs=0.001)
 
 
-def test_keyword_fallback_when_no_model(tmp_path, monkeypatch, categories):
-    monkeypatch.setattr(categorize, "MODEL_DIR", tmp_path)
-    monkeypatch.setattr(categorize, "_loaded_model", None)
-    # Merchant name literally contains the category name
-    txns = [_txn("Joe's Groceries Market", "JOE GROCERIES 12", "42.00", index=0)]
-    results = asyncio.run(categorize.suggest_categories(txns, categories))
-    g_id = categories[0]["id"]
-    assert results[0]["category_id"] == g_id
+def test_a_category_without_subcategories_gets_none(model, categories):
+    (result,) = model.score([_txn("Shell", "SHELL OIL", "45.00")], categories)
+    assert _top(result) == {"id": categories[2]["id"], "p": _top(result)["p"], "subs": []}
 
 
-def test_keyword_fallback_returns_none_when_no_overlap(tmp_path, monkeypatch, categories):
-    monkeypatch.setattr(categorize, "MODEL_DIR", tmp_path)
-    monkeypatch.setattr(categorize, "_loaded_model", None)
-    txns = [_txn("Random Store", "RANDOM 12345", "10.00", index=0)]
-    results = asyncio.run(categorize.suggest_categories(txns, categories))
-    assert results[0]["category_id"] is None
-    assert results[0]["subcategory_id"] is None
+def test_only_one_subcategory_ever_used_is_suggested_without_a_score(training_data, categories):
+    """Travel > Other today: there is nothing to score it against."""
+    travel = _cat("Travel", ["Oktoberfest", "Other"])
+    other = travel["subcategories"][1]["id"]
+    rows = training_data + [
+        {"merchant_name": "United Airlines", "raw_description": "UNITED 0162", "amount": "310.00",
+         "category_id": travel["id"], "subcategory_id": other, "weight": 1.0}
+    ] * 8
+    model = categorize.train_in_memory(rows)
+    (result,) = model.score([_txn("United Airlines", "UNITED 0163", "280.00")], [*categories, travel])
+    assert _top(result)["id"] == travel["id"]
+    assert _top(result)["p"] > 0
+    assert _top(result)["subs"] == [{"id": other, "p": None}]
+
+
+def test_inactive_categories_and_subcategories_are_never_suggested(model, categories):
+    groceries, dining, gas, income = categories
+    coffee, restaurants = dining["subcategories"]
+    active = [groceries, {**dining, "subcategories": [restaurants]}, income]
+    shell, starbucks = model.score(
+        [_txn("Shell", "SHELL OIL 777", "48.00"), _txn("Starbucks", "SQ *STARBUCKS", "5.50")],
+        active,
+    )
+    assert gas["id"] not in {e["id"] for e in shell["categories"]}
+    assert [s["id"] for s in _top(starbucks)["subs"]] == [restaurants["id"]]
+    assert model.score([_txn("Shell")], [_cat("Brand new")]) == [None]
+
+
+def test_a_refund_stays_with_the_shop_and_pay_is_still_income(model, categories):
+    """Money in used to be pushed into Income whenever Income made the top three."""
+    groceries, dining, _gas, income = categories
+    refund, pay = model.score(
+        [
+            _txn("Trader Joe's", "TRADER JOE'S #456 REFUND", "-62.18"),
+            _txn("Acme Corp Payroll", "ACME PAYROLL", "-2500.00"),
+        ],
+        [groceries, dining, income],  # three, so Income is always in the top three
+    )
+    assert _top(refund)["id"] == groceries["id"]
+    assert _top(pay)["id"] == income["id"]
+
+
+def test_too_little_history_gives_no_model(training_data):
+    assert categorize.train_in_memory(training_data[:29]) is None
+    assert categorize.train_in_memory(training_data[:8] * 5) is None  # one category only
 
 
 # ---------------------------------------------------------------------------

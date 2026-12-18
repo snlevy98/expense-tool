@@ -21,13 +21,12 @@ from fastapi import APIRouter, Depends, HTTPException, UploadFile
 from pydantic import BaseModel
 from sqlalchemy import and_, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
 
 from app.db.session import get_db
 from app.middleware.auth import require_auth
-from app.models.category import Category
 from app.models.transaction import Transaction
-from app.services import ai_service, budget_lifecycle
+from app.services import ai_service, budget_lifecycle, suggestions
+from app.services.claude_client import ClaudeStopped
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/amazon", tags=["amazon"])
@@ -261,18 +260,7 @@ async def analyze_orders(
         })
 
     # --- Load categories for AI ---
-    cat_result = await db.execute(
-        select(Category).options(selectinload(Category.subcategories))
-    )
-    categories = cat_result.scalars().all()
-    category_dicts = [
-        {
-            "id": str(c.id),
-            "name": c.name,
-            "subcategories": [{"id": str(s.id), "name": s.name} for s in c.subcategories],
-        }
-        for c in categories
-    ]
+    category_dicts = await suggestions.load_categories(db)
 
     # --- Build flat item list for AI (non-grocery only) ---
     non_grocery_order_ids = set(
@@ -287,7 +275,6 @@ async def analyze_orders(
         for i, item in enumerate(items_by_order.get(oid, [])):
             if item["description"]:
                 ai_items.append({
-                    "index": len(ai_items),
                     "merchant_name": item["description"],
                     "raw_description": item["description"],
                     "amount": str(item["price"]),
@@ -295,30 +282,25 @@ async def analyze_orders(
                 ai_item_map.append((oid, i))
 
     # --- AI category suggestions ---
-    suggestions_map: dict[int, dict] = {}
-    if ai_items:
-        try:
-            suggestions = await ai_service.suggest_categories(ai_items, category_dicts)
-            suggestions_map = {s["index"]: s for s in suggestions if isinstance(s, dict)}
-        except ai_service.RateLimitError:
-            logger.warning("AI rate limited during Amazon analysis — proceeding without suggestions")
-        except Exception:
-            logger.exception("AI suggestion failed during Amazon analysis")
-
-    # Attach suggestions back to items
-    for flat_idx, (oid, item_i) in enumerate(ai_item_map):
-        s = suggestions_map.get(flat_idx, {})
-        item = items_by_order[oid][item_i]
-        try:
-            item["suggested_category_id"] = (
-                uuid.UUID(s["category_id"]) if s.get("category_id") else None
+    # Best effort: items without one are picked by hand. Claude only, because
+    # the tracker's own classifier learned from merchants, not from products.
+    try:
+        for start in range(0, len(ai_items), ai_service.BATCH):
+            found = await ai_service.suggest_categories(
+                ai_items[start : start + ai_service.BATCH],
+                category_dicts,
+                feature="amazon_items",
             )
-            item["suggested_subcategory_id"] = (
-                uuid.UUID(s["subcategory_id"]) if s.get("subcategory_id") else None
-            )
-        except (ValueError, AttributeError):
-            item["suggested_category_id"] = None
-            item["suggested_subcategory_id"] = None
+            for i, suggestion in found.items():
+                oid, item_i = ai_item_map[start + i]
+                item = items_by_order[oid][item_i]
+                item["suggested_category_id"], item["suggested_subcategory_id"] = (
+                    suggestions.top_ids(suggestion)
+                )
+    except ClaudeStopped as exc:
+        logger.warning("Amazon analysis is going on without suggestions: %s", exc)
+    except Exception:
+        logger.exception("AI suggestion failed during Amazon analysis")
 
     # --- Match each order to a DB transaction ---
     grocery_matches: list[GroceryMatch] = []
@@ -504,6 +486,8 @@ async def itemize_orders(
         parent.subcategory_id = None
         parent.ai_suggested_category_id = most_common_cat
         parent.ai_suggested_subcategory_id = None
+        parent.suggestion = None
+        parent.suggestion_sure = False
         snapshots.append(budget_lifecycle.budget_snapshot(parent))
         modified += 1
 

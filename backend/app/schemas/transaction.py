@@ -80,7 +80,9 @@ class ImportConfirmItem(BaseModel):
     subcategory_id: uuid.UUID | None = None
     ai_suggested_category_id: uuid.UUID | None = None
     ai_suggested_subcategory_id: uuid.UUID | None = None
-    ai_enriched: bool = False  # frontend sets True for rows that went through /enrich
+    # frontend sets True for rows that went through /enrich, with or without
+    # getting a suggestion there
+    ai_enriched: bool = False
     matched_transaction_id: uuid.UUID | None = None  # set for Venmo→bank matches
 
 
@@ -125,3 +127,14 @@ class EnrichStatusResponse(BaseModel):
     running: bool
     processed: int
     total: int
+    # Rows still without a suggestion: ones the next run will try, and ones
+    # that used up their attempts (Auto-categorize tries those again).
+    waiting: int
+    given_up: int
+    # Why the rows above are still there, as of the last try.
+    last_error: str | None
+    last_error_at: datetime | None
+    # What is wrong with the AI settings right now, if anything.
+    settings_problem: str | None
+    month_spend_usd: float
+    monthly_cap_usd: float | None

@@ -39,6 +39,7 @@ from app.schemas.budget import (
 )
 from app.services import ai_service, budget_lifecycle, budget_math
 from app.services.budget_math import ZERO
+from app.services.claude_client import ClaudeNoAnswer, ClaudeStopped
 
 logger = logging.getLogger(__name__)
 
@@ -509,7 +510,7 @@ async def apply_exclusion_rules(
 # ---------------------------------------------------------------------------
 
 _FIVE = Decimal("5")
-_SUGGEST_TIMEOUT = 15.0  # whole provider chain; no per-call retry ladder here
+_SUGGEST_TIMEOUT = 30.0  # seconds the page waits before it gets the estimate
 _MONTH_NAME = ["", "January", "February", "March", "April", "May", "June",
                "July", "August", "September", "October", "November", "December"]
 
@@ -540,7 +541,7 @@ async def _gather_history(
 async def suggest_budget_v2(
     db: AsyncSession, month: int, year: int, months_back: int = 6
 ) -> BudgetSuggestResponse:
-    """History-driven cap suggestions (FR-5). AI (Groq → Gemini) within a short
+    """History-driven cap suggestions (FR-5). Claude within a short
     timeout, falling back to a deterministic 3-month-average heuristic. All
     amounts are sanitized: positive, $5 multiples, ≤3× the subcategory's
     historical max; locked subcategories keep their current cap."""
@@ -640,6 +641,8 @@ async def suggest_budget_v2(
                 ai_service.suggest_budget_v2(context), timeout=_SUGGEST_TIMEOUT
             )
             source = "ai"
+        except (ClaudeStopped, ClaudeNoAnswer) as exc:
+            logger.warning("No AI budget suggestion (%s) — using deterministic heuristic", exc)
         except Exception:
             logger.exception("AI budget suggestion failed — using deterministic heuristic")
             ai_map, provider, source = {}, None, "heuristic"

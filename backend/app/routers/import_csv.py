@@ -3,26 +3,24 @@ CSV import router: /preview, /enrich, and /confirm endpoints.
 
 /preview  — parses + deduplicates only; returns immediately (no AI)
 /enrich   — AI merchant normalization + category suggestion for a batch;
-             returns 503 on rate limit so the client can retry with backoff
+             returns 503 if it's worth retrying, 502 if it isn't
 /confirm  — saves confirmed transactions to the database
 """
 
 import asyncio
 import logging
 import uuid
-from collections import Counter, defaultdict
+from collections import Counter
 from datetime import timedelta
 from decimal import Decimal
 
 from fastapi import APIRouter, Depends, Form, HTTPException, UploadFile, status
 from sqlalchemy import and_, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
 
 from app.db.session import get_db
 from app.middleware.auth import require_auth
 from app.models.account import Account
-from app.models.category import Category
 from app.models.transaction import Transaction
 from app.schemas.transaction import (
     EnrichRequest,
@@ -33,7 +31,8 @@ from app.schemas.transaction import (
     ImportPreviewResponse,
     VenmoUnmatchedItem,
 )
-from app.services import ai_service, budget_lifecycle, budget_service
+from app.services import ai_service, budget_lifecycle, budget_service, suggestions
+from app.services.claude_client import ClaudeStopped
 from app.services.csv_service import parse_file
 from app.services.enrichment_service import run_background_enrichment
 
@@ -229,161 +228,69 @@ async def enrich_batch(
 ) -> EnrichResponse:
     """
     AI-enrich a batch of transactions: normalize merchant names and suggest categories.
-    Returns 503 when Gemini is rate-limited so the client can retry with backoff.
+    Returns 503 when Claude is briefly unavailable, so the client can retry with
+    backoff, and 502 when trying again won't help.
     """
     if not body.transactions:
         return EnrichResponse(results=[])
 
-    # ---- Load categories for suggestion ----
-    cat_result = await db.execute(
-        select(Category).options(selectinload(Category.subcategories))
-    )
-    categories = cat_result.scalars().all()
-    category_dicts = [
-        {
-            "id": str(c.id),
-            "name": c.name,
-            "subcategories": [{"id": str(s.id), "name": s.name} for s in c.subcategories],
-        }
-        for c in categories
+    context = await suggestions.load_context(db)
+
+    # Amazon transactions skip AI entirely: they have their own flow
+    regular = [
+        item for item in body.transactions if not suggestions.is_amazon(item.raw_description)
     ]
-
-    # ---- Build few-shot examples from past categorizations ----
-    # Prioritise transactions where the user corrected the AI suggestion,
-    # then manually categorized, then accepted AI suggestions.
-    # Deduplicate by merchant name, cap at 3 per category, 25 total.
-    examples_text = ""
+    names: dict[int, str] = {}
     try:
-        ex_result = await db.execute(
-            select(
-                Transaction.merchant_name,
-                Transaction.category_id,
-                Transaction.subcategory_id,
-                Transaction.ai_suggested_category_id,
+        # Skipped for Venmo, since merchant_name is already set to the other
+        # person's name during CSV parsing.
+        if (body.account_type or "").lower() != "venmo":
+            names = await ai_service.clean_merchant_names(
+                [
+                    {"raw_description": t.raw_description, "merchant_name": t.merchant_name}
+                    for t in regular
+                ]
             )
-            .where(Transaction.category_id.isnot(None))
-            .where(Transaction.merchant_name.isnot(None))
-            .order_by(Transaction.updated_at.desc())
-            .limit(300)
+        outcomes, stopped = await suggestions.suggest(
+            [
+                {
+                    "merchant_name": names.get(i, t.merchant_name),
+                    "raw_description": t.raw_description,
+                    "amount": str(t.amount),
+                }
+                for i, t in enumerate(regular)
+            ],
+            context,
         )
-        ex_rows = ex_result.all()
-
-        # Sort: user corrections first (changed from AI suggestion), then the rest
-        ex_rows = sorted(
-            ex_rows,
-            key=lambda r: 0 if (
-                r.ai_suggested_category_id and
-                r.category_id != r.ai_suggested_category_id
-            ) else 1,
-        )
-
-        # Build name lookup maps from already-loaded category_dicts
-        cat_name_map = {c["id"]: c["name"] for c in category_dicts}
-        subcat_name_map = {
-            s["id"]: s["name"]
-            for c in category_dicts
-            for s in c["subcategories"]
-        }
-
-        seen_merchants: set[str] = set()
-        per_category: dict[str, int] = defaultdict(int)
-        lines: list[str] = []
-
-        for row in ex_rows:
-            merchant_key = row.merchant_name.strip().lower()
-            cat_key = str(row.category_id)
-            if merchant_key in seen_merchants or per_category[cat_key] >= 3:
-                continue
-            cat_name = cat_name_map.get(cat_key, "")
-            if not cat_name:
-                continue
-            sub_name = subcat_name_map.get(str(row.subcategory_id or ""), "")
-            label = f"{cat_name} > {sub_name}" if sub_name else cat_name
-            lines.append(f'  - "{row.merchant_name}" → {label}')
-            seen_merchants.add(merchant_key)
-            per_category[cat_key] += 1
-            if len(lines) >= 25:
-                break
-
-        examples_text = "\n".join(lines)
-    except Exception:
-        logger.exception("Failed to load categorization examples — proceeding without them")
-
-    def _is_amazon(raw: str) -> bool:
-        upper = (raw or "").upper()
-        return "AMAZON" in upper or "AMZN" in upper
-
-    all_txns = [
-        {
-            "index": item.index,
-            "raw_description": item.raw_description,
-            "merchant_name": item.merchant_name,
-            "amount": str(item.amount),
-        }
-        for item in body.transactions
-    ]
-
-    # Split Amazon vs non-Amazon — Amazon transactions skip AI entirely
-    amazon_txns = [t for t in all_txns if _is_amazon(t["raw_description"])]
-    regular_txns = [t for t in all_txns if not _is_amazon(t["raw_description"])]
-
-    for t in amazon_txns:
-        t["merchant_name"] = "Amazon"
-
-    txns = all_txns  # keep original ordering for result assembly
-
-    is_venmo = (body.account_type or "").lower() == "venmo"
-
-    try:
-        suggestions: list[dict] = []
-        if regular_txns:
-            if not is_venmo:
-                # Normalize merchant names — skipped for Venmo since merchant_name
-                # is already set to the other person's name during CSV parsing.
-                descriptions = [t["raw_description"] for t in regular_txns]
-                normalized = await ai_service.normalize_merchant_names_batch(descriptions)
-                for txn, name in zip(regular_txns, normalized):
-                    if name:
-                        txn["merchant_name"] = name
-
-            # Suggest categories using merchant name + raw_description + past examples
-            suggestions = await ai_service.suggest_categories(
-                regular_txns, category_dicts, examples_text=examples_text
-            )
-
-    except ai_service.RateLimitError as exc:
+        if stopped:
+            raise stopped
+    except ClaudeStopped as exc:
+        # The page retries a 503 for about a minute, so anything waiting can't
+        # fix gets a different code. Either way the rows can still be imported,
+        # and stay waiting for a later run.
         raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="AI service temporarily unavailable — please retry.",
+            status_code=(
+                status.HTTP_503_SERVICE_UNAVAILABLE if exc.temporary
+                else status.HTTP_502_BAD_GATEWAY
+            ),
+            detail=f"AI suggestions are unavailable: {exc}.",
         ) from exc
 
-    suggestion_map: dict[int, dict] = {
-        s["index"]: s for s in suggestions if isinstance(s, dict)
+    results = {
+        item.index: EnrichResult(index=item.index, merchant_name="Amazon")
+        for item in body.transactions
     }
-
-    results: list[EnrichResult] = []
-    for txn in txns:
-        idx = txn["index"]
-        suggestion = suggestion_map.get(idx, {})
-        cat_id: uuid.UUID | None = None
-        subcat_id: uuid.UUID | None = None
-        try:
-            if suggestion.get("category_id"):
-                cat_id = uuid.UUID(suggestion["category_id"])
-            if suggestion.get("subcategory_id"):
-                subcat_id = uuid.UUID(suggestion["subcategory_id"])
-        except (ValueError, AttributeError):
-            pass
-        results.append(
-            EnrichResult(
-                index=idx,
-                merchant_name=txn["merchant_name"],
-                ai_suggested_category_id=cat_id,
-                ai_suggested_subcategory_id=subcat_id,
-            )
+    for i, (item, outcome) in enumerate(zip(regular, outcomes)):
+        category_id, subcategory_id = (
+            suggestions.top_ids(outcome.suggestion) if outcome.suggestion else (None, None)
         )
-
-    return EnrichResponse(results=results)
+        results[item.index] = EnrichResult(
+            index=item.index,
+            merchant_name=names.get(i, item.merchant_name),
+            ai_suggested_category_id=category_id,
+            ai_suggested_subcategory_id=subcategory_id,
+        )
+    return EnrichResponse(results=list(results.values()))
 
 
 @router.post("/confirm", status_code=status.HTTP_201_CREATED)
@@ -416,7 +323,9 @@ async def confirm_import(
                 existing.raw_description = item.raw_description
                 existing.ai_suggested_category_id = item.ai_suggested_category_id
                 existing.ai_suggested_subcategory_id = item.ai_suggested_subcategory_id
-                existing.ai_enriched = item.ai_enriched
+                existing.suggestion = None  # it described the old ids
+                existing.suggestion_sure = False
+                existing.ai_enriched = _has_a_category(existing)
                 existing.import_batch_id = import_batch_id
                 saved_transactions.append(existing)
         else:
@@ -431,12 +340,12 @@ async def confirm_import(
                 amount=item.amount,
                 ai_suggested_category_id=item.ai_suggested_category_id,
                 ai_suggested_subcategory_id=item.ai_suggested_subcategory_id,
-                ai_enriched=item.ai_enriched,
                 is_recurring=False,
                 import_source=item.import_source,
                 import_batch_id=import_batch_id,
                 external_reference=item.external_reference,
             )
+            txn.ai_enriched = _has_a_category(txn)
             db.add(txn)
             saved_transactions.append(txn)
 
@@ -452,14 +361,22 @@ async def confirm_import(
     # Auto-exclude per the exclusion rules (FR-4.3); re-settles affected months.
     await budget_service.apply_exclusion_rules(db, saved_transactions)
 
+    # The enrichment run has its own sessions, so it has to be able to see the rows.
+    await db.commit()
+
     asyncio.create_task(_run_recurring_detection(saved_transactions, db))
 
-    # Enrich any transactions the frontend didn't finish processing before confirm
-    unenriched = [t for t in saved_transactions if not t.ai_enriched]
-    if unenriched:
-        asyncio.create_task(run_background_enrichment(unenriched))
+    # Enrich any transactions that got no suggestion before confirm
+    if any(not t.ai_enriched for t in saved_transactions):
+        asyncio.create_task(run_background_enrichment())
 
     return {"imported": len(saved_transactions), "import_batch_id": str(import_batch_id)}
+
+
+def _has_a_category(txn: Transaction) -> bool:
+    """Confirmed or suggested. The page's own "enriched" flag isn't enough: it
+    also covers rows that were sent for a suggestion and didn't get one."""
+    return (txn.category_id or txn.ai_suggested_category_id) is not None
 
 
 async def _run_recurring_detection(
