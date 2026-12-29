@@ -165,6 +165,8 @@ In the same setup screen (or later under **Environment → Environment Variables
 > `ALLOWED_ORIGINS` accepts a comma-separated list. If you have a custom domain, include both:
 > `https://my-app.vercel.app,https://expenses.mydomain.com`
 
+> **Thread limit.** The backend runs numpy's and scikit-learn's math libraries on one thread each: `app/__init__.py` sets `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS` and `MKL_NUM_THREADS` to `1` unless they are already set. Otherwise they start a thread per core of the host, and on a small instance training the category classifier can stall for many minutes. You don't need to set them on Render. If you have, they can stay or go: a value set there wins.
+
 4. Click **Create Web Service**. Render will build and deploy automatically. The first deploy takes ~3 minutes.
 
 ### 3d. Copy your backend URL
