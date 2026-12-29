@@ -12,7 +12,15 @@ from app.db.session import get_db
 from app.middleware.auth import require_auth
 from app.models.transaction import Transaction
 from app.schemas.budget import BudgetExclusionUpdate
-from app.schemas.transaction import EnrichPendingResponse, EnrichStatusResponse, PaginatedTransactions, TransactionOut, TransactionUpdate
+from app.schemas.transaction import (
+    EnrichPendingResponse,
+    EnrichStatusResponse,
+    PaginatedTransactions,
+    ReviewRequest,
+    ReviewResponse,
+    TransactionOut,
+    TransactionUpdate,
+)
 from app.services.claude_client import blocked_reason
 from app.services.enrichment_service import (
     get_enrichment_status,
@@ -21,9 +29,11 @@ from app.services.enrichment_service import (
     run_background_enrichment,
 )
 from app.services.transaction_service import (
+    ReviewRefused,
     delete_transaction,
     export_transactions_csv,
     get_transactions,
+    review_transactions,
     set_budget_exclusion,
     update_transaction,
 )
@@ -53,6 +63,24 @@ async def uncategorized_count(
         select(func.count()).select_from(Transaction).where(and_(*conditions))
     )
     return {"count": result.scalar_one()}
+
+
+@router.post("/review", response_model=ReviewResponse)
+async def review_transactions_endpoint(
+    body: ReviewRequest,
+    db: AsyncSession = Depends(get_db),
+    auth: dict = Depends(require_auth),
+) -> ReviewResponse:
+    """File up to 200 transactions at once, or put them back (Sage's review
+    screen). Each one changes only if it still holds `expected`; the rest are
+    reported, not refused. Budget months are settled again once for all of
+    them. A bad category or subcategory refuses the whole request with 422."""
+    try:
+        return ReviewResponse(**await review_transactions(db, body.items))
+    except ReviewRefused as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+        ) from exc
 
 
 @router.get("/export")

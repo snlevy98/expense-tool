@@ -15,7 +15,7 @@ from sqlalchemy.orm import selectinload
 from app.models.category import Category
 from app.models.subcategory import Subcategory
 from app.models.transaction import Transaction
-from app.schemas.transaction import TransactionOut, TransactionUpdate
+from app.schemas.transaction import ReviewItem, TransactionOut, TransactionUpdate
 from app.services import budget_lifecycle
 from app.services.budget_math import (
     effective_category_expr,
@@ -228,6 +228,113 @@ async def set_budget_exclusion(
     if after != before:
         await budget_lifecycle.reconcile_transaction_change(db, [before, after])
     return _to_transaction_out(txn)
+
+
+MAX_REVIEW_ITEMS = 200
+
+
+class ReviewRefused(ValueError):
+    """The whole request is refused and nothing was written. The text is for the caller."""
+
+
+async def _check_review_ids(db: AsyncSession, items: list[ReviewItem]) -> None:
+    """Every target is both ids or neither, active, and the subcategory belongs
+    to the category. `expected` is compared, not validated: it describes what
+    the caller saw, which may be anything."""
+    if not items:
+        raise ReviewRefused("items is empty")
+    if len(items) > MAX_REVIEW_ITEMS:
+        raise ReviewRefused(f"at most {MAX_REVIEW_ITEMS} items at a time")
+    ids = [item.transaction_id for item in items]
+    if len(set(ids)) != len(ids):
+        raise ReviewRefused("a transaction appears more than once")
+    wanted = {item.subcategory_id for item in items if item.subcategory_id}
+    subs = {}
+    if wanted:
+        rows = await db.execute(
+            select(Subcategory.id, Subcategory.category_id, Subcategory.is_active, Category.is_active)
+            .join(Category, Category.id == Subcategory.category_id)
+            .where(Subcategory.id.in_(wanted))
+        )
+        subs = {row[0]: (row[1], row[2] and row[3]) for row in rows}
+    for item in items:
+        if (item.category_id is None) != (item.subcategory_id is None):
+            raise ReviewRefused("give both category_id and subcategory_id, or neither")
+        if item.subcategory_id is None:
+            continue
+        found = subs.get(item.subcategory_id)
+        if found is None or not found[1]:
+            raise ReviewRefused(f"subcategory {item.subcategory_id} is unknown or inactive")
+        if found[0] != item.category_id:
+            raise ReviewRefused(
+                f"subcategory {item.subcategory_id} does not belong to category {item.category_id}"
+            )
+
+
+async def review_transactions(db: AsyncSession, items: list[ReviewItem]) -> dict:
+    """File many transactions at once, or put them back (Sage's review screen).
+
+    One database transaction. Each row is locked, in id order like enrichment's
+    save, and changed only if it still holds what the caller saw (`expected`).
+    Then budget months are settled again **once**, for every row whose budget
+    snapshot moved. Confirming a suggestion as it stands moves none, so it
+    settles nothing (see update_transaction). The stored suggestion is never
+    touched, so a transaction put back comes back with its scores.
+    """
+    await _check_review_ids(db, items)
+    rows = await db.execute(
+        select(Transaction)
+        .where(Transaction.id.in_([item.transaction_id for item in items]))
+        .order_by(Transaction.id)
+        .with_for_update()
+    )
+    current = {txn.id: txn for txn in rows.scalars()}
+
+    results: list[dict] = []
+    moved: list[Transaction] = []
+    befores: dict[uuid.UUID, dict] = {}
+    for item in items:
+        txn = current.get(item.transaction_id)
+        if txn is None:
+            results.append({"transaction_id": item.transaction_id, "status": "missing"})
+            continue
+        now = {"category_id": txn.category_id, "subcategory_id": txn.subcategory_id}
+        target = {"category_id": item.category_id, "subcategory_id": item.subcategory_id}
+        expected = {
+            "category_id": item.expected.category_id,
+            "subcategory_id": item.expected.subcategory_id,
+        }
+        if now == target:
+            status = "already"
+        elif now != expected:
+            status = "changed"
+        else:
+            befores[txn.id] = budget_lifecycle.budget_snapshot(txn)
+            txn.category_id = item.category_id
+            txn.subcategory_id = item.subcategory_id
+            moved.append(txn)
+            status = "filed"
+        results.append({"transaction_id": txn.id, "status": status, "current": now})
+
+    if moved:
+        await db.flush()
+        for txn in moved:
+            # The database sets updated_at, and async code can't load it later.
+            await db.refresh(txn)
+    snapshots: list[dict] = []
+    for txn in moved:
+        after = budget_lifecycle.budget_snapshot(txn)
+        if after != befores[txn.id]:
+            snapshots += [befores[txn.id], after]
+    if snapshots:
+        await budget_lifecycle.reconcile_transaction_change(db, snapshots)
+
+    for result in results:
+        txn = current.get(result["transaction_id"])
+        if txn is not None and result["status"] == "filed":
+            result["current"] = {"category_id": txn.category_id, "subcategory_id": txn.subcategory_id}
+    counts = {key: sum(r["status"] == key for r in results) for key in ("filed", "already", "changed", "missing")}
+    return {"results": results, **counts}
 
 
 async def delete_transaction(
