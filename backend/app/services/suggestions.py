@@ -54,11 +54,18 @@ logger = logging.getLogger(__name__)
 #   "below_threshold"  rows whose best category the classifier scores under
 #                      categorize.CATEGORY_CONFIDENCE_THRESHOLD
 #   "fallback_only"    only when there is too little history to train on
-CLAUDE_HANDLES = "below_threshold"
+#
+# Set by the accuracy test of 2026-12-29: on 550 filed rows Claude got
+# category and subcategory right on 356 (64.7%) and the classifier on 318
+# (57.8%), and in August 85 to 68 of 140.
+CLAUDE_HANDLES = "all"
 
 # A row is sure when Claude and the classifier pick the same category and
 # subcategory and the classifier's score is at least this. None: nothing is
 # sure, and Claude is only asked about the rows it handles.
+#
+# None after the same test: in July 118 rows would have been sure and 97 of
+# them (82.2%) were right, under the 90% the rule asks of each month.
 SURE_THRESHOLD: float | None = None
 
 # ---------------------------------------------------------------------------

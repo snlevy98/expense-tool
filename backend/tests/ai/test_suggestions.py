@@ -66,15 +66,30 @@ async def settle(scores, *names, attempts=0, **kw):
 
 
 # ---------------------------------------------------------------------------
-# As it ships: nothing sure, Claude on the rows the classifier doubts
+# As the accuracy test of 2026-12-29 set it: Claude on every row, nothing sure
 # ---------------------------------------------------------------------------
 
-def test_nothing_is_sure_until_the_accuracy_test_says_so():
+def test_the_values_the_accuracy_test_set():
+    assert suggestions.CLAUDE_HANDLES == "all"
     assert suggestions.SURE_THRESHOLD is None
-    assert suggestions.CLAUDE_HANDLES == "below_threshold"
 
 
-async def test_claude_gets_only_the_rows_the_classifier_doubts(answers):
+async def test_as_it_ships_claude_settles_even_a_confident_row(answers):
+    answers["x"] = claude_says(category=B, sub=B1)
+    outcomes, _ = await settle([model(0.99)], "x")
+    assert outcomes == [Outcome(answers["x"], sure=False)]
+
+
+# ---------------------------------------------------------------------------
+# The other ways the test could have come out
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def doubted_rows_only(monkeypatch):
+    monkeypatch.setattr(suggestions, "CLAUDE_HANDLES", "below_threshold")
+
+
+async def test_claude_gets_only_the_rows_the_classifier_doubts(answers, doubted_rows_only):
     sure_pick, doubted, unscored = model(0.40), model(0.39), None
     answers.update(doubted=claude_says(category=B, sub=B1), unscored=claude_says(category=C, sub=None))
     outcomes, reason = await settle([sure_pick, doubted, unscored], "fine", "doubted", "unscored")
@@ -89,10 +104,6 @@ async def test_agreeing_is_not_sure_while_no_threshold_is_set(answers):
     outcomes, _ = await settle([model(0.39)], "x")
     assert outcomes == [Outcome(claude_says(), sure=False)]
 
-
-# ---------------------------------------------------------------------------
-# The other two ways the test can come out
-# ---------------------------------------------------------------------------
 
 async def test_claude_on_every_row(answers, monkeypatch):
     monkeypatch.setattr(suggestions, "CLAUDE_HANDLES", "all")
@@ -113,7 +124,9 @@ async def test_claude_only_without_a_classifier(answers, monkeypatch):
     assert outcomes == [Outcome(claude_says())]
 
 
-async def test_with_a_threshold_claude_sees_every_row_but_settles_only_its_own(answers, monkeypatch):
+async def test_with_a_threshold_claude_sees_every_row_but_settles_only_its_own(
+    answers, monkeypatch, doubted_rows_only
+):
     monkeypatch.setattr(suggestions, "SURE_THRESHOLD", 0.5)
     answers.update(agree=claude_says(), differ=claude_says(category=B, sub=B1))
     outcomes, _ = await settle([model(0.8), model(0.8), model(0.8)], "agree", "differ", "no answer")
@@ -145,7 +158,7 @@ def test_what_counts_as_sure(mine, theirs, threshold, sure):
 # When Claude fails
 # ---------------------------------------------------------------------------
 
-async def test_an_outage_keeps_what_the_classifier_settled(answers):
+async def test_an_outage_keeps_what_the_classifier_settled(answers, doubted_rows_only):
     answers["everything"] = stopped()
     outcomes, reason = await settle([model(0.9), model(0.1)], "fine", "doubted")
     assert outcomes == [Outcome(model(0.9)), Outcome()]  # no attempt used

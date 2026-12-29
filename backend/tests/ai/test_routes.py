@@ -73,7 +73,7 @@ def confirm_row(house, merchant="Corner Cafe", **kw):
 async def test_csv_enrich_gives_names_and_ids(api, house, claude):
     await house.history()
     claude.names["ZYXW QVBN 0123 TX"] = "Zyxw"
-    claude.files["Zyxw"] = "Home > Utilities"
+    claude.files = {"Zyxw": "Home > Utilities", "Corner Cafe": "Food > Dining"}
     response = await api.post("/import/enrich", json={"transactions": [
         csv_row(4), csv_row(7, "Zyxw Qvbn"), csv_row(9, "Amazon Mktp"),
     ]})

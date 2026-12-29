@@ -49,7 +49,21 @@ def assert_waiting(txn, *, attempts, error):
 # When it works
 # ---------------------------------------------------------------------------
 
-async def test_a_known_merchant_is_settled_by_the_classifier(house, claude):
+async def test_as_it_ships_claude_files_even_a_familiar_merchant(house, claude):
+    await house.history()
+    claude.files["Corner Cafe"] = "Food > Groceries"
+    txn_id = await house.add("Corner Cafe")
+    await run_background_enrichment()
+
+    txn = await house.get(txn_id)
+    assert txn.ai_enriched and txn.suggestion["source"] == "claude"
+    assert top_pick(txn) == (house.ids["Food"], house.ids["Food > Groceries"])
+    assert txn.suggestion_sure is False
+
+
+async def test_a_known_merchant_is_settled_by_the_classifier(house, claude, monkeypatch):
+    """Had the accuracy test given the classifier the rows it is sure of."""
+    monkeypatch.setattr(suggestions, "CLAUDE_HANDLES", "below_threshold")
     await house.history()
     txn_id = await house.add("Corner Cafe", raw="SQ *CORNER CAFE 0123 TX")
     claude.names["SQ *CORNER CAFE 0123 TX"] = "The Corner Cafe"
@@ -178,29 +192,29 @@ async def test_a_stop_keeps_rows_waiting_and_shows_why(house, claude, failure):
     for _ in range(4):  # more often than there are attempts
         await run_background_enrichment()
 
-    for txn_id in unknown:
+    # With Claude on every row, a merchant the classifier knows waits too.
+    for txn_id in [known, *unknown]:
         assert_waiting(await house.get(txn_id), attempts=0, error=failure.text)
-    # The classifier didn't need Claude for this one. Its name stays as it was.
-    row = await house.get(known)
-    assert row.ai_enriched and row.suggestion["source"] == "model"
-    assert row.merchant_name == "Corner Cafe"
-    assert row.enrich_error is None
+    assert (await house.get(known)).merchant_name == "Corner Cafe"
     # One failed call a run, not one for every batch.
     assert len(claude.questions) == 4
     now = await status(house)
-    assert (now["waiting"], now["given_up"], now["last_error"]) == (30, 0, failure.text)
+    assert (now["waiting"], now["given_up"], now["last_error"]) == (31, 0, failure.text)
     assert (datetime.now(timezone.utc) - now["last_error_at"]).total_seconds() < 60
 
     # And once it works again, they are all picked up and the error is gone.
     claude.hook, claude.otherwise = None, "Food > Dining"
     await run_background_enrichment()
-    assert all([(await house.get(i)).ai_enriched for i in unknown])
+    assert all([(await house.get(i)).ai_enriched for i in [known, *unknown]])
     now = await status(house)
     assert (now["waiting"], now["last_error"], now["last_error_at"]) == (0, None, None)
 
 
 @pytest.mark.parametrize("name", ["ANTHROPIC_API_KEY", "CLAUDE_MODEL", "AI_MONTHLY_BUDGET_USD"])
 async def test_a_missing_setting_stops_only_the_part_that_needs_claude(house, claude, monkeypatch, name):
+    """With Claude on every row, that part is everything; this shows the
+    classifier's part carrying on had it been given rows of its own."""
+    monkeypatch.setattr(suggestions, "CLAUDE_HANDLES", "below_threshold")
     monkeypatch.setattr(settings, name, "")
     await house.history()
     known, unknown = await house.add("Corner Cafe"), await house.add("Zyxw Qvbn")
