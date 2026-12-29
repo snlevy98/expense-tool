@@ -217,10 +217,16 @@ async def set_budget_exclusion(
     txn.budget_excluded = excluded
     txn.budget_excluded_source = "manual"
     await db.flush()
+    # The database sets updated_at, so the flush leaves it unloaded, and
+    # reading it later can't load it in async code. Without this the answer
+    # failed and the change was rolled back.
+    await db.refresh(txn)
 
-    await budget_lifecycle.reconcile_transaction_change(
-        db, [before, budget_lifecycle.budget_snapshot(txn)]
-    )
+    # Re-settle only if the charge moved in or out of a budget. Asking for the
+    # state it already has must not settle its month again (see update_transaction).
+    after = budget_lifecycle.budget_snapshot(txn)
+    if after != before:
+        await budget_lifecycle.reconcile_transaction_change(db, [before, after])
     return _to_transaction_out(txn)
 
 

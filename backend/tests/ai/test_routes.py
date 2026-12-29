@@ -295,6 +295,112 @@ async def test_changing_it_still_settles_the_month_again(api, house):
     assert await _balance(house) == D("200.00")
 
 
+
+# ---------------------------------------------------------------------------
+# Leaving a charge out of the budget
+# ---------------------------------------------------------------------------
+
+async def _closed_june(house, amount="30.47") -> uuid.UUID:
+    """June closed with a $100 cap and one charge. Under the cap, it saved the
+    rest. Over it, there was nothing saved yet to cover it, and $40 was saved
+    later."""
+    dining = house.ids["Food > Dining"]
+    left = D(100) - D(amount)
+    await house.save(
+        Budget(category_id=house.ids["Food"], subcategory_id=dining, month=6, year=2026, amount=100),
+        BudgetMonth(month=6, year=2026, settled_at=datetime.now(timezone.utc)),
+        *(
+            [
+                SavedBalance(subcategory_id=dining, balance=left),
+                SavedBalanceEvent(
+                    subcategory_id=dining, delta=left, balance_after=left, month=6, year=2026,
+                    reason=SavedBalanceEvent.REASON_SURPLUS,
+                ),
+            ]
+            if left > 0 else [SavedBalance(subcategory_id=dining, balance=40)]
+        ),
+    )
+    return await house.add(amount=amount, when="2026-06-10", filed="Food > Dining")
+
+
+async def _events(house) -> int:
+    return len(await house.all(SavedBalanceEvent))
+
+
+async def test_excluding_a_charge_is_saved_and_shown(api, house):
+    txn_id = await _closed_june(house)
+    response = await api.patch(
+        f"/transactions/{txn_id}/budget-exclusion", json={"budget_excluded": True}
+    )
+    assert response.status_code == 200, response.text
+    shown = response.json()
+    assert (shown["id"], shown["budget_excluded"], shown["budget_excluded_source"]) == (
+        str(txn_id), True, "manual",
+    )
+    assert shown["category_name"] == "Food" and shown["subcategory_name"] == "Dining"
+    assert shown["merchant_name"] == "Corner Cafe"  # what Sage reads from the answer
+    txn = await house.get(txn_id)
+    assert (txn.budget_excluded, txn.budget_excluded_source) == (True, "manual")
+    assert datetime.fromisoformat(shown["updated_at"]) == txn.updated_at
+
+
+async def test_excluding_and_including_again_puts_the_balance_back(api, house):
+    txn_id = await _closed_june(house)
+    assert await _balance(house) == D("69.53")
+    await api.patch(f"/transactions/{txn_id}/budget-exclusion", json={"budget_excluded": True})
+    assert await _balance(house) == D("100.00")  # June spent nothing after all
+    response = await api.patch(
+        f"/transactions/{txn_id}/budget-exclusion", json={"budget_excluded": False}
+    )
+    assert response.json()["budget_excluded"] is False
+    assert await _balance(house) == D("69.53")
+
+
+@pytest.mark.parametrize("excluded", [True, False])
+async def test_asking_for_the_state_it_already_has_changes_nothing(api, house, excluded):
+    """June's saved balance doesn't match what settling it again would give
+    now: an overage nothing covered (not excluded), or a balance from before the
+    exclusion (excluded). A request that changes nothing must leave it alone."""
+    txn_id = await _closed_june(house, amount="150.00")
+    async with house.Session() as db:
+        (await db.get(Transaction, txn_id)).budget_excluded = excluded
+        (await db.get(Transaction, txn_id)).budget_excluded_source = "manual"
+        await db.commit()
+    before, events = await house.get(txn_id), await _events(house)
+    response = await api.patch(
+        f"/transactions/{txn_id}/budget-exclusion", json={"budget_excluded": excluded}
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["budget_excluded"] is excluded
+    after = await house.get(txn_id)
+    assert after.updated_at == before.updated_at
+    assert await _balance(house) == D("40.00") and await _events(house) == events
+
+
+async def test_a_manual_choice_overrides_a_rule(api, house):
+    """A rule left it out; saying so by hand pins it, so the rules can't put it
+    back, and the budget doesn't move."""
+    txn_id = await _closed_june(house)
+    async with house.Session() as db:
+        txn = await db.get(Transaction, txn_id)
+        txn.budget_excluded, txn.budget_excluded_source = True, "rule"
+        await db.commit()
+    balance, events = await _balance(house), await _events(house)
+    response = await api.patch(
+        f"/transactions/{txn_id}/budget-exclusion", json={"budget_excluded": True}
+    )
+    assert response.json()["budget_excluded_source"] == "manual"
+    assert (await house.get(txn_id)).budget_excluded_source == "manual"
+    assert await _balance(house) == balance and await _events(house) == events
+
+
+async def test_excluding_an_unknown_transaction(api, house):
+    response = await api.patch(
+        f"/transactions/{uuid.uuid4()}/budget-exclusion", json={"budget_excluded": True}
+    )
+    assert response.status_code == 404
+
+
 def test_the_status_route_is_not_taken_for_a_transaction_id():
     paths = [r.path for r in transactions.router.routes]
     assert paths.index("/transactions/enrich-status") < paths.index("/transactions/{transaction_id}")
