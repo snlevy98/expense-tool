@@ -18,9 +18,14 @@ from app.schemas.transaction import (
     PaginatedTransactions,
     ReviewRequest,
     ReviewResponse,
+    SplitRequest,
+    SplitResponse,
     TransactionOut,
     TransactionUpdate,
+    UnsplitRequest,
+    UnsplitResponse,
 )
+from app.services import split_service
 from app.services.claude_client import blocked_reason
 from app.services.enrichment_service import (
     get_enrichment_status,
@@ -173,6 +178,48 @@ async def update_transaction_endpoint(
             status_code=status.HTTP_404_NOT_FOUND, detail="Transaction not found"
         )
     return result
+
+
+@router.post("/{transaction_id}/split", response_model=SplitResponse)
+async def split_transaction_endpoint(
+    transaction_id: uuid.UUID,
+    body: SplitRequest,
+    db: AsyncSession = Depends(get_db),
+    auth: dict = Depends(require_auth),
+) -> SplitResponse:
+    """Split a waiting charge into parts in different categories (Sage's review
+    screen). The bank's row becomes the last part and keeps its reference, as
+    Plaid sync expects. A transaction that changed since the caller saw it is
+    reported as changed, not split."""
+    try:
+        return SplitResponse(
+            **await split_service.split_transaction(db, transaction_id, body.parts, body.expected)
+        )
+    except split_service.SplitRefused as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+        ) from exc
+
+
+@router.post("/{transaction_id}/unsplit", response_model=UnsplitResponse)
+async def unsplit_transaction_endpoint(
+    transaction_id: uuid.UUID,
+    body: UnsplitRequest,
+    db: AsyncSession = Depends(get_db),
+    auth: dict = Depends(require_auth),
+) -> UnsplitResponse:
+    """Undo a split, all or nothing: refused (as changed) if any row differs
+    from what the split left."""
+    try:
+        return UnsplitResponse(
+            **await split_service.unsplit_transaction(
+                db, transaction_id, body.parts, body.bank_amount, body.restore
+            )
+        )
+    except split_service.SplitRefused as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+        ) from exc
 
 
 @router.patch("/{transaction_id}/budget-exclusion", response_model=TransactionOut)

@@ -2,7 +2,7 @@ import uuid
 from datetime import date, datetime
 from decimal import Decimal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class TransactionOut(BaseModel):
@@ -24,6 +24,9 @@ class TransactionOut(BaseModel):
     external_reference: str | None = None
     budget_excluded: bool = False
     budget_excluded_source: str | None = None
+    note: str | None = None
+    split_parent_id: uuid.UUID | None = None
+    bank_amount: Decimal | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -36,10 +39,30 @@ class TransactionOut(BaseModel):
 class TransactionUpdate(BaseModel):
     category_id: uuid.UUID | None = None
     subcategory_id: uuid.UUID | None = None
-    merchant_name: str | None = None
+    # The column holds 200; a longer name used to fail with a 500.
+    merchant_name: str | None = Field(default=None, max_length=200)
     raw_description: str | None = None
     amount: Decimal | None = None
     transaction_date: date | None = None
+    # Blank clears it.
+    note: str | None = Field(default=None, max_length=500)
+
+    @field_validator("merchant_name")
+    @classmethod
+    def _name_not_blank(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = " ".join(value.split())
+        if not value:
+            raise ValueError("merchant_name can't be blank")
+        return value
+
+    @field_validator("note")
+    @classmethod
+    def _blank_note_is_none(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return value.strip() or None
 
 
 class ReviewIds(BaseModel):
@@ -79,6 +102,78 @@ class ReviewResponse(BaseModel):
     already: int
     changed: int
     missing: int
+
+
+class SplitPart(BaseModel):
+    """One part of a split. Every part but the last gives its amount; the last
+    is null and takes whatever is left."""
+
+    category_id: uuid.UUID
+    subcategory_id: uuid.UUID
+    amount: Decimal | None = None
+
+
+class SplitExpected(ReviewIds):
+    """What the caller saw: unfiled, at this amount. A transaction that no
+    longer matches is not split, and is reported as changed."""
+
+    amount: Decimal
+
+
+class SplitRequest(BaseModel):
+    parts: list[SplitPart]
+    expected: SplitExpected
+
+
+class SplitPartOut(BaseModel):
+    """A row of a split as it now stands. `bank` is the row the bank knows
+    about, which is always the last part."""
+
+    id: uuid.UUID
+    amount: Decimal
+    category_id: uuid.UUID | None
+    subcategory_id: uuid.UUID | None
+    transaction_date: date
+    budget_excluded: bool
+    bank: bool
+
+
+class SplitCurrent(ReviewIds):
+    amount: Decimal
+
+
+class SplitResponse(BaseModel):
+    # split: done. changed: it no longer matched `expected`, so nothing was
+    # done. missing: no such transaction.
+    status: str
+    current: SplitCurrent | None = None
+    parts: list[SplitPartOut] = []
+    bank_amount: Decimal | None = None
+
+
+class UnsplitPart(BaseModel):
+    """A row as the split left it. Undo goes ahead only if every row still
+    matches."""
+
+    id: uuid.UUID
+    amount: Decimal
+    category_id: uuid.UUID | None
+    subcategory_id: uuid.UUID | None
+    transaction_date: date
+    budget_excluded: bool = False
+
+
+class UnsplitRequest(BaseModel):
+    parts: list[UnsplitPart]
+    bank_amount: Decimal
+    restore: ReviewIds = ReviewIds()
+
+
+class UnsplitResponse(BaseModel):
+    # unsplit: done. changed: some row differs from what the split left (the
+    # ids are listed), so nothing was done. missing: the bank's row is gone.
+    status: str
+    changed: list[uuid.UUID] = []
 
 
 class ImportPreviewItem(BaseModel):

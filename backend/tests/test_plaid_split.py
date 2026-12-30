@@ -357,3 +357,75 @@ async def test_two_syncs_at_once_add_each_transaction_once(monkeypatch, _migrate
             await db.execute(delete(PlaidItem).where(PlaidItem.id == item_id))
             await db.commit()
         await engine.dispose()
+
+
+# ---------------------------------------------------------------------------
+# A charge split by hand in Sage (POST /transactions/{id}/split, Increment 34c)
+# follows the same contract, so the bank's later news keeps it adding up.
+# ---------------------------------------------------------------------------
+
+async def _hand_split(db, linked, make_category, make_subcategory, charge="86.12"):
+    """A synced $86.12 charge split by hand: $52 Home, the rest Food."""
+    from app.schemas.transaction import SplitExpected, SplitPart
+    from app.services import split_service
+
+    item, account = linked
+    await _sync(db, item, added=[_bank("store", charge)])
+    (parent,) = await _rows(db, account)
+    food, home = await make_category("Food"), await make_category("Home")
+    groceries = await make_subcategory(food, "Groceries")
+    supplies = await make_subcategory(home, "Supplies")
+    result = await split_service.split_transaction(
+        db, parent.id,
+        [
+            SplitPart(category_id=home.id, subcategory_id=supplies.id, amount=Decimal("52.00")),
+            SplitPart(category_id=food.id, subcategory_id=groceries.id),
+        ],
+        SplitExpected(amount=Decimal(charge)),
+    )
+    assert result["status"] == "split"
+    return item, account, parent
+
+
+async def test_a_hand_split_is_on_the_itemize_contract(
+    db_session, linked, make_category, make_subcategory
+):
+    _, account, parent = await _hand_split(db_session, linked, make_category, make_subcategory)
+    rows = await _rows(db_session, account)
+    assert parent.bank_amount == Decimal("86.12") and parent.amount == Decimal("34.12")
+    assert parent.external_reference == "store"
+    assert {r.split_parent_id for r in rows if r.id != parent.id} == {parent.id}
+    assert _total(rows) == Decimal("86.12")
+
+
+async def test_a_hand_split_takes_a_changed_amount_on_its_last_part(
+    db_session, linked, make_category, make_subcategory
+):
+    item, account, parent = await _hand_split(db_session, linked, make_category, make_subcategory)
+    await _sync(db_session, item, modified=[_bank("store", "90.12")])
+    rows = await _rows(db_session, account)
+    assert _total(rows) == Decimal("90.12")
+    assert parent.amount == Decimal("38.12")
+    assert sorted(r.amount for r in rows) == [Decimal("38.12"), Decimal("52.00")]
+
+
+async def test_a_hand_split_goes_when_the_charge_is_removed(
+    db_session, linked, make_category, make_subcategory
+):
+    item, account, _ = await _hand_split(db_session, linked, make_category, make_subcategory)
+    await _sync(db_session, item, removed=["store"])
+    assert await _rows(db_session, account) == []
+
+
+async def test_a_reissued_charge_keeps_a_hand_split(
+    db_session, linked, make_category, make_subcategory
+):
+    item, account, parent = await _hand_split(db_session, linked, make_category, make_subcategory)
+    await _sync(
+        db_session, item,
+        added=[_bank("store-2", "86.12", day=datetime.date(2026, 3, 11))],
+        removed=["store"],
+    )
+    rows = await _rows(db_session, account)
+    assert len(rows) == 2 and _total(rows) == Decimal("86.12")
+    assert parent.external_reference == "store-2"
