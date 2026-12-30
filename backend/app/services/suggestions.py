@@ -9,7 +9,9 @@ What is stored in transactions.suggestion:
                      "subs": [{"id": "<uuid>", "p": 0.7105}]}]}
 
   - source is "model" (the tracker's own classifier), "claude", or "rule"
-    (reserved for merchant rules).
+    (a merchant rule: services/merchant_rules.py documents its extra keys).
+    A rule row is always sure, whatever SURE_THRESHOLD says; enrichment and
+    the rule endpoints set that, not this module.
   - Entries are best first. The first category and its first subcategory always
     equal ai_suggested_category_id / ai_suggested_subcategory_id, which budgets
     read.

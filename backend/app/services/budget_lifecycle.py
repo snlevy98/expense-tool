@@ -249,6 +249,37 @@ def budget_snapshot(txn) -> dict:
     }
 
 
+def changed_pairs(befores: list[dict | None], afters: list[dict | None]) -> list[dict]:
+    """Only the (month, subcategory) pairs whose spending really changed, as
+    snapshots reconcile_transaction_change accepts.
+
+    `befores` and `afters` are budget_snapshot()s of every row a change
+    created, changed or deleted (None for a row that didn't exist on that
+    side). A pair counts only if its total moved: splitting a charge into
+    parts that stay in one subcategory moves nothing, and re-settling a month
+    that didn't change can still lower its saved balance (see
+    update_transaction), so it is left alone.
+    """
+    net: dict[tuple[int, int, uuid.UUID], Decimal] = {}
+
+    def add(snapshot: dict | None, sign: int) -> None:
+        if not snapshot or not snapshot.get("subcategory_id") or snapshot.get("budget_excluded"):
+            return
+        when = snapshot["transaction_date"]
+        key = (when.year, when.month, snapshot["subcategory_id"])
+        net[key] = net.get(key, ZERO) + sign * Decimal(str(snapshot["amount"]))
+
+    for snapshot in befores:
+        add(snapshot, -1)
+    for snapshot in afters:
+        add(snapshot, 1)
+    return [
+        {"transaction_date": date(year, month, 1), "subcategory_id": sub}
+        for (year, month, sub), total in sorted(net.items(), key=lambda kv: (kv[0][0], kv[0][1], str(kv[0][2])))
+        if total != 0
+    ]
+
+
 async def reconcile_transaction_change(
     db: AsyncSession, snapshots: list[dict | None]
 ) -> None:

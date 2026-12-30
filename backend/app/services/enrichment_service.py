@@ -21,7 +21,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import AsyncSessionLocal
 from app.models.transaction import Transaction
-from app.services import ai_service, ai_usage, budget_lifecycle, budget_service, suggestions
+from app.services import (
+    ai_service,
+    ai_usage,
+    budget_lifecycle,
+    budget_service,
+    merchant_rules,
+    suggestions,
+)
 from app.services.claude_client import ClaudeStopped, settings_problem
 from app.services.suggestions import MAX_ATTEMPTS, Context, Outcome
 
@@ -260,6 +267,8 @@ async def _save(
         .with_for_update()
     )
     current = {t.id: t for t in result.scalars()}
+    # Read now, not when the run started: a rule deleted meanwhile must not apply.
+    rules = await merchant_rules.active_rules_by_key(db)
     settled: list[Transaction] = []
     snapshots: list[dict] = []
     for i, (row, outcome) in enumerate(zip(rows, outcomes)):
@@ -270,9 +279,14 @@ async def _save(
             txn.ai_enriched = True
             txn.enrich_error = txn.enrich_error_at = None
             continue
-        if outcome.failed:
+        # The cleaned name, unless someone renamed the row while Claude was asked.
+        name = names[i] if i in names and txn.merchant_name == row.merchant_name else txn.merchant_name
+        # A merchant rule makes the row sure, whatever Claude said or whether it
+        # answered at all. It never files it: category_id stays empty.
+        rule = rules.get(merchant_rules.merchant_key(name))
+        if outcome.failed and rule is None:
             txn.enrich_attempts += 1
-        if outcome.suggestion is None:
+        if outcome.suggestion is None and rule is None:
             txn.enrich_error = (
                 NO_ANSWER if outcome.failed else stopped.text[:200] if stopped else None
             )
@@ -280,13 +294,31 @@ async def _save(
             continue
 
         before = budget_lifecycle.budget_snapshot(txn)
-        txn.ai_suggested_category_id, txn.ai_suggested_subcategory_id = (
-            suggestions.top_ids(outcome.suggestion)
-        )
-        txn.suggestion = outcome.suggestion
-        txn.suggestion_sure = outcome.sure
-        if i in names and txn.merchant_name == row.merchant_name:
-            txn.merchant_name = names[i]
+        if rule is not None:
+            merchant_rules.put_rule(
+                txn,
+                rule,
+                under=outcome.suggestion,
+                under_sure=outcome.sure,
+                under_ids=dict(
+                    zip(
+                        ("category_id", "subcategory_id"),
+                        (
+                            None if v is None else str(v)
+                            for v in suggestions.top_ids(outcome.suggestion)
+                        ),
+                    )
+                )
+                if outcome.suggestion
+                else {"category_id": None, "subcategory_id": None},
+            )
+        else:
+            txn.ai_suggested_category_id, txn.ai_suggested_subcategory_id = (
+                suggestions.top_ids(outcome.suggestion)
+            )
+            txn.suggestion = outcome.suggestion
+            txn.suggestion_sure = outcome.sure
+        txn.merchant_name = name
         txn.ai_enriched = True
         txn.enrich_error = txn.enrich_error_at = None
         settled.append(txn)
