@@ -60,6 +60,10 @@ NO_RLS_TABLES = {
     "saved_balance_events", "saved_balances",
 }
 HOSTED_TABLES = OPEN_POLICY_TABLES | NO_RLS_TABLES
+# Tables added after close_public_access that Sage may read, each by Levy's
+# choice: merchant_rules (Increment 34c, 2026-12-29), so Sage lists the rules
+# without waking the tracker.
+LATER_READER_TABLES = {"merchant_rules"}
 
 
 # ---------------------------------------------------------------------------
@@ -191,6 +195,12 @@ async def _seed(conn) -> None:
         await conn.execute(sql, *args)
 
 
+SEED_RULE = (
+    "INSERT INTO merchant_rules (id, merchant_key, merchant_name, category_id, subcategory_id)"
+    " SELECT $1, 'seed', 'Seed', category_id, id FROM subcategories LIMIT 1"
+)
+
+
 async def _seed_later_tables() -> None:
     """A row in each table that later migrations add, written by the app's login."""
     conn = await _connect(user=APP, password="app")
@@ -199,6 +209,7 @@ async def _seed_later_tables() -> None:
             "INSERT INTO ai_usage (id, feature, model, cost_usd, outcome)"
             " VALUES ($1, 'categories', 'made-up', 0.01, 'ok')", uuid.uuid4(),
         )
+        await conn.execute(SEED_RULE, uuid.uuid4())
     finally:
         await conn.close()
 
@@ -373,7 +384,7 @@ def test_sage_reads_exactly_what_it_read_before(hosted):
 def test_sage_was_given_nothing_new(hosted):
     """The cost log above all: no grant, and no policy that would let one work."""
     after = hosted["after"]
-    for table in after["tables"] - READER_TABLES:
+    for table in after["tables"] - READER_TABLES - LATER_READER_TABLES:
         assert after["privileges"]["assistant_ro", table] == set(), table
         assert after["works"]["assistant_ro", table] == set(), table
 
@@ -448,8 +459,29 @@ def test_down_leaves_access_closed_and_up_repeats(hosted):
     assert "public access stays closed" in log
     down = asyncio.run(_snapshot())
     _alembic("upgrade", "head")
+    # Down drops the tables later migrations made, and their rows with them.
+    asyncio.run(_seed_later_tables())
     again = asyncio.run(_snapshot())
     for role in PUBLIC_ROLES:
         for table in HOSTED_TABLES:
             assert down["works"][role, table] == set()
     assert again == hosted["after"]
+
+
+async def test_sage_reads_the_merchant_rules_and_nothing_more(hosted):
+    """Given by the migration that adds the table, SELECT only, and the read
+    policy lets the rows through."""
+    after = hosted["after"]
+    for table in LATER_READER_TABLES:
+        assert after["privileges"]["assistant_ro", table] == {"SELECT"}, table
+        assert after["works"]["assistant_ro", table] == {"SELECT"}, table
+    conn = await _connect()
+    try:
+        tx = conn.transaction()
+        await tx.start()
+        await conn.execute(SEED_RULE + " ON CONFLICT DO NOTHING", uuid.uuid4())
+        await conn.execute("SET LOCAL ROLE assistant_ro")
+        assert await conn.fetchval("SELECT count(*) FROM merchant_rules") >= 1
+        await tx.rollback()
+    finally:
+        await conn.close()

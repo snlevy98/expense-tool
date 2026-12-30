@@ -104,6 +104,8 @@ class Transaction(Base, TimestampMixin):
         index=True,
     )
     bank_amount: Mapped[float | None] = mapped_column(Numeric(10, 2), nullable=True)
+    # What the household wrote about this charge. Nothing else reads it.
+    note: Mapped[str | None] = mapped_column(String(500), nullable=True)
 
     account:Mapped["Account"] = relationship(  # noqa: F821
         "Account", back_populates="transactions"
